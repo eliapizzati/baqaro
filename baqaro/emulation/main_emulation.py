@@ -124,56 +124,35 @@ erdf_model = "log_normal_evol_halo_mass"
 from baqaro.utils.sim_config import boxsize, N_particles_per_side, simulation_name
 
 
-# Mirror the exact order that main_training.py uses to compose the
-# output filename: maxsnap -> foldmass -> merger_delay_mode -> notes -> subset_tag.
-name_file = "{}_erdf_{}_maxsnap_{}".format(
-    simulation_name, erdf_model, max_snap
-    )
-if fold_subhalo_mass:
-    name_file += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file += "_{}".format(merger_delay_mode)
-
-
-if notes_file_training is not None:
-    name_file_training = name_file + "_{}".format(notes_file_training)
-else:
-    name_file_training = name_file
-
-if notes_file_emulation is not None:
-    name_file_emulation = name_file + "_{}".format(notes_file_emulation)
-else:
-    name_file_emulation = name_file
-
-if subset_tag:
-    name_file_training  += "_sub_{}".format(subset_tag)
-    name_file_emulation += "_sub_{}".format(subset_tag)
-
-# Growth-cap + madau-feff tokens (read from env), appended to BOTH the training
-# and emulation names in the SAME order as main_training.py (_g before
-# _feffcorr). Without these, an emulation run can neither find a capped/_feffcorr
-# training file nor name its emulators distinctly from the uncapped/uncorrected ones.
-# Single canonical home for the token logic: utils.sim_config.growth_feff_suffix.
-from baqaro.utils.sim_config import growth_feff_suffix
-_gf_suffix = growth_feff_suffix()
-name_file_training  += _gf_suffix
-name_file_emulation += _gf_suffix
+# The training file's and the emulators' names: main_training.py's identity (no
+# bestfit token) with the training / emulation notes token respectively, through
+# the one grammar in utils.run_identity.RunIdentity.
+from baqaro.utils.run_identity import RunIdentity
+_ident = RunIdentity.from_env(bestfit_default=None, notes_file="", subset_tag=subset_tag or "")
+name_file = _ident.name_file
+name_file_training = _ident.replace(notes_file=notes_file_training or None).name_file
+name_file_emulation = _ident.replace(notes_file=notes_file_emulation or None).name_file
 
 
 path_out = get_output_path(source=source_dir)
-path_emul_qlf = os.path.join(path_out, "emulators", f"emulator_qlf_{name_file_emulation}.xz")
-path_pca_qlf = os.path.join(path_out, "emulators", f"pca_qlf_{name_file_emulation}.xz")
+# Bounded names (utils/run_identity.py, 2026-11-19): historical full names when they fit, else compacted +
+# hash; existing pre-rule files resolved.
+_ident_emulation = _ident.replace(notes_file=notes_file_emulation or None)
+_ident_training = _ident.replace(notes_file=notes_file_training or None)
+path_emul_qlf = _ident_emulation.emulator_file(path_out, "qlf")
+path_pca_qlf = _ident_emulation.emulator_file(path_out, "qlf", "pca")
 
-path_emul_bhmf = os.path.join(path_out, "emulators", f"emulator_bhmf_{name_file_emulation}.xz")
-path_pca_bhmf = os.path.join(path_out, "emulators", f"pca_bhmf_{name_file_emulation}.xz")
+path_emul_bhmf = _ident_emulation.emulator_file(path_out, "bhmf")
+path_pca_bhmf = _ident_emulation.emulator_file(path_out, "bhmf", "pca")
 
-path_emul_cerdf = os.path.join(path_out, "emulators", f"emulator_cerdf_{name_file_emulation}.xz")
-path_pca_cerdf = os.path.join(path_out, "emulators", f"pca_cerdf_{name_file_emulation}.xz")
+path_emul_cerdf = _ident_emulation.emulator_file(path_out, "cerdf")
+path_pca_cerdf = _ident_emulation.emulator_file(path_out, "cerdf", "pca")
 
-path_emul_qhmf = os.path.join(path_out, "emulators", f"emulator_qhmf_{name_file_emulation}.xz")
-path_pca_qhmf = os.path.join(path_out, "emulators", f"pca_qhmf_{name_file_emulation}.xz")
+path_emul_qhmf = _ident_emulation.emulator_file(path_out, "qhmf")
+path_pca_qhmf = _ident_emulation.emulator_file(path_out, "qhmf", "pca")
+_ident_emulation.register(path_out)        # no-op unless the emulator names are compacted
 
-path_file_training = os.path.join(path_out, "training", f"training_data_emulation_{name_file_training}.hdf5")
+path_file_training = _ident_training.training_file(path_out)
 
 
 print("Loading data from", path_file_training)

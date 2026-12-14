@@ -28,7 +28,6 @@ Env
   BAQARO_HEADLESS=1            (skip plt.show, save PDFs)
 """
 import os
-import glob
 import json
 import numpy as np
 import h5py
@@ -46,6 +45,7 @@ from baqaro.utils.sim_config import (
     fold_subhalo_mass as fold,
     merger_delay_mode as merger_mode,
     growth_feff_suffix,
+    tdyn_fraction_default,
 )
 import qhtools.utils.natconst as nc
 from qhtools.utils.my_utils import to_solar
@@ -93,22 +93,24 @@ TRAIN_DIR = os.path.join(out, "training")
 HALO_DIR = os.path.join(out, "halo_subsets")
 
 
-def _name_file(notes):
-    nf = f"{simulation_name}_erdf_{erdf_model}_maxsnap_{max_snap}"
-    if fold:
-        nf += "_foldmass"
-    if merger_mode != "instant_old":
-        nf += f"_{merger_mode}"
-    if notes is not None:
-        nf += f"_{notes}"
-    if subset_tag:
-        nf += f"_sub_{subset_tag}"
-    nf += growth_feff_suffix()
-    return nf
+def _identity(notes):
+    """The training / emulator identity through the one grammar (utils.run_identity.RunIdentity): this
+    script's sim / max_snap / mode / subset with the env's model options (the hand-built chain here lacked
+    `_mdef_`; 2026-11-19)."""
+    from baqaro.utils.run_identity import RunIdentity
+    from baqaro.utils.sim_config import halo_mass_def
+    model = RunIdentity.from_env(bestfit_default=None, notes_file="", subset_tag="")
+    return RunIdentity(simulation_name=simulation_name, max_snap=max_snap, merger_delay_mode=merger_mode,
+                       erdf_model=erdf_model, fold_subhalo_mass=bool(fold), halo_mass_def=halo_mass_def,
+                       notes_file=notes or None, subset_tag=subset_tag or None,
+                       growth_sum_max=model.growth_sum_max, madau_feff_correction=model.madau_feff_correction,
+                       adaf_eta_crit=model.adaf_eta_crit, adaf_mass_budget=model.adaf_mass_budget)
 
 
-NAME_EMUL = _name_file(notes_emul)
-NAME_TRAIN = _name_file(notes_train)
+IDENT_EMUL = _identity(notes_emul)
+IDENT_TRAIN = _identity(notes_train)
+NAME_EMUL = IDENT_EMUL.name_file
+NAME_TRAIN = IDENT_TRAIN.name_file
 # Short name for figure filenames (matches comparison_config / corner /
 # results_comparison convention) — strips the verbose _erdf_<model> and
 # _sub_<tag> tokens that otherwise make the saved name ~150 chars.
@@ -135,10 +137,11 @@ else:
     # and then overlaid every survivor -- producing multi-MB figures nobody
     # asked for. Filtering on "a run exists" makes a bare run plot exactly what
     # it is able to plot.
-    _evo_dir = os.path.join(out, "evolution")
+    # (found by the identity the runs carry, not by their filenames: utils.run_catalog, 2026-11-19)
+    from baqaro.utils.run_catalog import list_products
+    _with_run = {str(a.get("bestfit_name")) for a in list_products(out, "forward")}
     BESTFITS = [k for k, e in BESTFIT_REGISTRY.items()
-                if e.get("sim") == simulation_name and e.get("max_snap") == max_snap
-                and glob.glob(os.path.join(_evo_dir, f"*_bestfit_{k}_*"))]
+                if e.get("sim") == simulation_name and e.get("max_snap") == max_snap and k in _with_run]
 if not BESTFITS:
     raise SystemExit("No bestfits selected (set BAQARO_BESTFIT_NAMES or check sim/max_snap).")
 
@@ -150,7 +153,7 @@ WANT = ({s.strip() for s in _plot_env.split(",") if s.strip()}
 # ==========================================
 # TRAINING SCHEMA (bins + normalizations + axes)
 # ==========================================
-_train_path = os.path.join(TRAIN_DIR, f"training_data_emulation_{NAME_TRAIN}.hdf5")
+_train_path = IDENT_TRAIN.training_file(out)
 if not os.path.exists(_train_path):
     raise SystemExit(f"Training schema not found: {_train_path}\n(set BAQARO_NOTES_FILE_TRAINING?)")
 with h5py.File(_train_path, "r") as f:
@@ -171,7 +174,7 @@ NZ = len(sn)
 # EMULATORS (load only those requested + present)
 # ==========================================
 def _load_emu(q):
-    p = os.path.join(EMU_DIR, f"emulator_{q}_{NAME_EMUL}.xz")
+    p = IDENT_EMUL.emulator_file(out, q)
     if not os.path.exists(p):
         print(f"  [skip {q}] emulator not found: {os.path.basename(p)}")
         return None
@@ -180,16 +183,79 @@ def _load_emu(q):
 EMU = {q: _load_emu(q) for q in ("qlf", "bhmf", "cerdf", "qhmf") if q in WANT}
 EMU = {q: e for q, e in EMU.items() if e is not None}
 
-# Halo-mass subset cache (needed for QHMF real binning).
-_halo_glob = glob.glob(os.path.join(HALO_DIR, f"subset_{simulation_name}_maxsnap{evo_max_snap}_*{evo_subset_tag}*__halo_masses.npy"))
-halo_all = np.load(_halo_glob[0], mmap_mode="r") if _halo_glob else None
-if "qhmf" in EMU and halo_all is None:
-    print("  [warn] no halo-mass subset cache found -> QHMF real binning disabled")
+def _halo_cache_for_run(f):
+    """Halo-mass subset cache (QHMF real binning) of the open run ``f``, or None.
+
+    The cache must be the one of the run's own subsample, so its name is built
+    from the run's tree mode (provenance; ``BAQARO_SUBSET_FROM_MODE`` when the
+    run borrowed another mode's subsample), not globbed: a glob also matches the
+    other tree generations and the per-chunk caches."""
+    mode = merger_mode
+    try:
+        mode = str(f["provenance"].attrs.get("merger_delay_mode", merger_mode))
+        env = json.loads(f["provenance"].attrs["swift_env_json"])
+        mode = (env.get("BAQARO_SUBSET_FROM_MODE") or "").strip() or mode
+    except (KeyError, ValueError, TypeError):
+        pass
+    nf = (f"{simulation_name}_maxsnap{evo_max_snap}_nboundthresh40_halofilter_global"
+          f"_tdynfraction_{tdyn_fraction_default}")
+    if fold:
+        nf += "_foldmass"
+    if mode != "instant_old":
+        nf += f"_{mode}"
+    p = os.path.join(HALO_DIR, f"subset_{nf}_{evo_subset_tag}__halo_masses.npy")
+    if not os.path.exists(p):
+        print(f"  [warn] no halo-mass subset cache {os.path.basename(p)} -> QHMF real binning disabled")
+        return None
+    h = np.load(p, mmap_mode="r")
+    n = f["subset/weights"].shape[0]
+    if h.shape[1] != n:
+        print(f"  [warn] halo cache {os.path.basename(p)} has {h.shape[1]} halos, run has {n} "
+              f"-> QHMF real binning disabled")
+        return None
+    return h
+
+
+_evo_override = os.environ.get("BAQARO_EVO_FILE", "").strip()
+if _evo_override and len(BESTFITS) > 1:
+    raise SystemExit("BAQARO_EVO_FILE names one forward run: select exactly one bestfit.")
 
 
 def _evolution_file(key):
-    g = glob.glob(os.path.join(EVO_DIR, f"bh_evolution_*maxsnap_{evo_max_snap}_*_bestfit_{key}_sub_*{evo_subset_tag}*.hdf5"))
-    return g[0] if g else None
+    """The forward run to compare against for ``key``.
+
+    ``BAQARO_EVO_FILE`` (a path, or a basename in evolution/) wins. Otherwise
+    the run must carry this emulator's model tokens: its name ends in
+    ``growth_feff_suffix()`` (cap, f_eff, ADAF), which also drops the physics
+    variants (``_nomerge``, ``_tau0``, ...), and it must be on this emulator's
+    tree mode. Several runs of one bestfit coexist on disk (tree generations,
+    delay variants, ADAF twins), so an ambiguous match is listed and skipped
+    rather than one being picked at random."""
+    if _evo_override:
+        p = _evo_override if os.path.isabs(_evo_override) else os.path.join(EVO_DIR, _evo_override)
+        if not os.path.exists(p):
+            raise SystemExit(f"BAQARO_EVO_FILE not found: {p}")
+        return p
+    # by identity (utils.run_catalog), not by a filename pattern: bounded names may be compacted (2026-11-19)
+    from baqaro.utils.run_catalog import find_products
+    from baqaro.utils.run_catalog import list_products
+    from baqaro.utils.sim_config import halo_mass_def as _mdef
+    sel = {"bestfit_name": key, "max_snap": evo_max_snap, "merger_delay_mode": merger_mode}
+    if evo_subset_tag:
+        sel["subset_tag"] = evo_subset_tag
+    cands = find_products(out, "forward", name_file_endswith=growth_feff_suffix(), **sel)
+    if not evo_subset_tag:          # as the old `_sub_*{tag}*` glob with an empty tag: any SUBSAMPLED run
+        _sub = {a["path"]: a.get("subset_tag") for a in list_products(out, "forward")}
+        cands = [p for p in cands if _sub.get(p)]
+    # the emulator's halo-mass definition: runs before 2026-11-06 record none (= lastmax)
+    _md = {a["path"]: (a.get("halo_mass_def") or "lastmax") for a in list_products(out, "forward")}
+    cands = [p for p in cands if _md.get(p, "lastmax") == _mdef]
+    if len(cands) > 1:
+        print(f"[{key}] {len(cands)} forward runs match; set BAQARO_EVO_FILE to one of:")
+        for p in cands:
+            print(f"    {os.path.basename(p)}")
+        return None
+    return cands[0] if cands else None
 
 
 def _real_and_pred(key, evf, par):
@@ -199,13 +265,17 @@ def _real_and_pred(key, evf, par):
     dq = np.full((NZ, len(Lc)), -np.inf); db = np.full((NZ, len(Mc)), -np.inf)
     dc = np.full((NZ, len(Lthr), len(Ec)), -np.inf); dh = np.full((NZ, len(Lthr), len(Hc)), -np.inf)
     with h5py.File(evf, "r") as f:
+        halo_all = _halo_cache_for_run(f) if "qhmf" in EMU else None
         w = np.asarray(f["subset/weights"], float)
-        n_snap_real = f["Lbols_all"].shape[0]
+        # Row of each stored snapshot: a run saved with BAQARO_SNAPSHOTS_TO_SAVE
+        # keeps only some rows, so row index != snapshot number.
+        rows = ({int(s): r for r, s in enumerate(f["snapshots"][:])} if "snapshots" in f
+                else {s: s for s in range(f["Lbols_all"].shape[0])})
         for iz, s in enumerate(sn):
-            if s >= n_snap_real:
-                continue  # schema snapshot beyond this (shorter) real run -> leave -inf, skipped downstream
-            L = np.asarray(f["Lbols_all"][s], float)
-            bh = np.asarray(f["black_hole_masses_all"][s], float)
+            if s not in rows:
+                continue  # schema snapshot not stored in this real run -> leave -inf, skipped downstream
+            L = np.asarray(f["Lbols_all"][rows[s]], float)
+            bh = np.asarray(f["black_hole_masses_all"][rows[s]], float)
             if "qlf" in EMU:
                 c, _ = np.histogram(L, qbins, weights=w)
                 with np.errstate(divide="ignore"): dq[iz] = np.where(c * qn > 0, np.log10(c * qn), -np.inf)
@@ -255,7 +325,8 @@ print("========== emulator vs REAL main_evolution — medAE/RMS (dex) ==========
 for ki, key in enumerate(BESTFITS):
     evf = _evolution_file(key)
     if evf is None:
-        print(f"[{key}] NO main_evolution output found (run it with BAQARO_BESTFIT_NAME={key}) — skipping")
+        print(f"[{key}] no unique main_evolution output with this emulator's tokens "
+              f"(run it with BAQARO_BESTFIT_NAME={key}, or set BAQARO_EVO_FILE) — skipping")
         continue
     par = np.array([get_bestfit(key)[p] for p in PARAM_ORDER])
     RES[key] = _real_and_pred(key, evf, par)

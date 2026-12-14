@@ -134,6 +134,13 @@ def run_one_model(params: np.ndarray, config: dict) -> dict:
     # training products are bit-identical; set by main_training from the
     # BAQARO_MADAU_FEFF_CORRECTION env var. See core_functions/madau_feff.py.
     madau_feff_correction = config.get("madau_feff_correction", False)
+    # ADAF luminosity regime (Habouzit+22): L_bol *= eta/eta_crit below eta_crit,
+    # the same eps in the mass budget, (1 - eps_eff) (consistent budget, 2026-10-13). main_training puts the key in config ONLY when on (it
+    # enters every run_id hash), so a missing key is the fiducial 0.0 = off.
+    adaf_eta_crit = float(config.get("adaf_eta_crit", 0.0))
+    # ADAF mass budget (2026-10-25): absent = "consistent"; "wind" = growth as without
+    # ADAF, light dimmed only (main_training sets the key only when on AND wind).
+    adaf_mass_budget = str(config.get("adaf_mass_budget", "consistent"))
     # Per-snapshot growth-sum cap (numerical guardrail mode). Default 50.0 never
     # bites; set by main_training from BAQARO_GROWTH_SUM_MAX so a capped emulator
     # matches a capped forward run. See core_functions/main_evolution.py.
@@ -250,6 +257,7 @@ def run_one_model(params: np.ndarray, config: dict) -> dict:
     _merger_mapping_dtype = np.int32 if use_subsample_local else mt_track_ids.dtype
     _merger_mapping = np.full(n_storage, -1, dtype=_merger_mapping_dtype)
 
+
     # Pre-allocate statistics buffers (reused every saved snapshot)
     _bh_phys = np.empty(n_storage, dtype=np.float32)
     _Lbol_phys = np.empty(n_storage, dtype=np.float32)
@@ -363,6 +371,8 @@ def run_one_model(params: np.ndarray, config: dict) -> dict:
                 rng_buffers=_rng_buffers,
                 growth_max=growth_sum_max,
                 madau_feff_correction=madau_feff_correction,
+                adaf_eta_crit=adaf_eta_crit,
+                adaf_mass_budget=adaf_mass_budget,
             )
             t_accretion += time.time() - _t
 
@@ -393,8 +403,20 @@ def run_one_model(params: np.ndarray, config: dict) -> dict:
                 # dying AT this snapshot is kept: it is itself a merger
                 # source, and chain resolution forwards the deposit.
                 dest_death = mt_death_index[dest_ids]
-                alive = (current_halo_masses[_to_storage(dest_ids)] > 0.0) \
-                    & ((dest_death == -1) | (dest_death >= i))
+                tree_alive = (dest_death == -1) | (dest_death >= i)
+                # _to_storage returns -1 for a target outside the subset; NumPy would read that as the LAST
+                # storage slot, so the mass is looked up only for targets inside it (as main_evolution does).
+                # The closure guarantees every live target is in the subset: one outside is an error
+                # (2026-11-18: before, the liveness test read slot [-1] and dropped or kept such a pair
+                # depending on whatever BH sat there).
+                dest_pos_all = _to_storage(dest_ids)
+                in_storage = dest_pos_all >= 0
+                if global_to_storage is not None:
+                    outside = ~in_storage & tree_alive
+                    assert not outside.any(), (
+                        "merger target outside the subset storage map (closure invariant violated)")
+                alive = in_storage & tree_alive \
+                    & (current_halo_masses[np.where(in_storage, dest_pos_all, 0)] > 0.0)
                 src_ids = src_ids[alive]
                 dest_ids = dest_ids[alive]
 
@@ -402,17 +424,17 @@ def run_one_model(params: np.ndarray, config: dict) -> dict:
                     # Convert to storage positions once
                     src_pos = _to_storage(src_ids)
                     dest_pos = _to_storage(dest_ids)
-
                     # Closure guarantees every merger src/dest is in the subset,
                     # so _to_storage never returns the -1 sentinel here. Guard it
                     # cheaply: a -1 would alias storage slot [-1] (the last BH)
                     # and mis-deposit. Subsample mode
                     # only (identity map in full-sim -> global_to_storage None).
-                    if global_to_storage is not None:
+                    if global_to_storage is not None and src_pos.size:
                         assert src_pos.min() >= 0 and dest_pos.min() >= 0, (
                             "merger src/dest outside the subset storage map "
                             "(closure invariant violated)"
                         )
+
 
                     # Resolve merger chains A → B → C in storage space.
                     _merger_mapping[src_pos] = dest_pos
@@ -526,9 +548,10 @@ def run_one_model(params: np.ndarray, config: dict) -> dict:
     print(f"    statistics  = {t_stats:.3f}s  ({n_stats_computed} redshifts)", flush=True)
     print(f"  [MODEL] Total: {runtime_total:.2f}s (setup={t_setup:.3f}s + loop={runtime_loop:.2f}s)", flush=True)
 
-    return {
+    out = {
         "log_qlfs": log_qlfs,
         "log_bhmfs": log_bhmfs,
         "log_cerdfs": log_cerdfs,
         "log_qhmfs": log_qhmfs,
     }
+    return out

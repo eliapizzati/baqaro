@@ -51,10 +51,7 @@ from baqaro.emulation.emulation_testing_helpers import hunt_cv_failure
 from baqaro.emulation.loading_helpers import load_training_data
 from baqaro.utils.my_dir import get_output_path
 from baqaro.utils.sim_config import (
-    simulation_name,
     max_snap,
-    fold_subhalo_mass,
-    merger_delay_mode,
     FIDUCIAL_NOTES_TRAINING,
     FIDUCIAL_NOTES_EMULATION,
     FIDUCIAL_SMOOTH_TRAINING,
@@ -89,34 +86,20 @@ erdf_model = "log_normal_evol_halo_mass"
 k_folds = int(os.environ.get("BAQARO_CV_KFOLDS", "5"))
 _max_pca = int(os.environ.get("BAQARO_MAX_PCA_COMPONENTS", "15"))
 
-# Same filename composition order as main_training / main_emulation:
-# maxsnap -> foldmass -> merger_delay_mode -> notes -> subset_tag.
-name_file = "{}_erdf_{}_maxsnap_{}".format(simulation_name, erdf_model, max_snap)
-if fold_subhalo_mass:
-    name_file += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file += "_{}".format(merger_delay_mode)
-
-name_file_training = name_file + ("_{}".format(notes_file_training) if notes_file_training else "")
-name_file_emulation = name_file + ("_{}".format(notes_file_emulation) if notes_file_emulation else "")
-if subset_tag:
-    name_file_training += "_sub_{}".format(subset_tag)
-    name_file_emulation += "_sub_{}".format(subset_tag)
-
-# Growth-cap + madau-f_eff tokens (after _sub_, matching main_training /
-# main_emulation) so CV reads the matching capped/_feffcorr training file.
-from baqaro.utils.sim_config import growth_feff_suffix
-_gf_suffix = growth_feff_suffix()
-name_file_training += _gf_suffix
-name_file_emulation += _gf_suffix
+# The training file's and the emulators' identity through the one grammar (utils.run_identity.RunIdentity),
+# as main_training / main_emulation build them (the hand-built chain here lacked `_mdef_`; 2026-11-19).
+from baqaro.utils.run_identity import RunIdentity
+_ident = RunIdentity.from_env(bestfit_default=None, notes_file="", subset_tag=subset_tag or "")
+_ident_training = _ident.replace(notes_file=notes_file_training or None)
+_ident_emulation = _ident.replace(notes_file=notes_file_emulation or None)
+name_file_training = _ident_training.name_file
+name_file_emulation = _ident_emulation.name_file
 
 path_out = get_output_path(source=source_dir)
-path_file_training = os.path.join(
-    path_out, "training", f"training_data_emulation_{name_file_training}.hdf5"
-)
+path_file_training = _ident_training.training_file(path_out)
 report_path = os.environ.get(
     "BAQARO_CV_REPORT",
-    os.path.join(path_out, "emulators", f"cv_report_{name_file_emulation}.json"),
+    os.path.join(path_out, "emulators", _ident_emulation.derived_name("cv_report_", ".json")),
 )
 
 

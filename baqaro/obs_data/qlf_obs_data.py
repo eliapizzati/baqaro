@@ -47,6 +47,7 @@ from baqaro.obs_data.qlf_shen_model import (
     dic_gamma_1_polished,
     dic_gamma_2_polished,
 )
+from baqaro.utils.likelihood_fixes import enabled as _likelihood_fix_enabled
 
 # Bundled QLF measurements, resolved relative to this package so they are found
 # both from a source checkout and from an installed copy.
@@ -79,17 +80,22 @@ class Qlf_data:
         which is anchored at ``max(x)`` and can be much narrower. The fitted
         Poisson term is width-independent, but the bright-end non-detection
         penalty is not.
+    x_center : array_like, optional
+        Bin centres (binned datasets only). Equal to ``x`` unless
+        BAQARO_QLF_X_BARYCENTRE places ``x`` at the bin barycentres; the bin
+        edges are ``x_center -/+ dlogL / 2`` either way.
     """
     def __init__(self, x_data, y_data, errs, label, systematic_err=None, log_L_axis=None, log_qlf_fit=None,
-                 covariance=None, dlogL=None):
+                 covariance=None, dlogL=None, x_center=None):
         self.x = np.array(x_data)
         self.data = np.array(y_data)
         self.errs = errs
         # Per-bin TRUE widths (binned datasets only; None for raw/unbinned).
         # The topmost bin can be narrower than BIN_WIDTH after the top-edge fix.
         # Consumed by the QLF Poisson precompute when
-        # BAQARO_QLF_NONDET_TRUE_WIDTH=1.
+        # BAQARO_QLF_NONDET_TRUE_WIDTH=1 or BAQARO_QLF_NONDET_FROM_EDGE=1.
         self.dlogL = np.array(dlogL) if dlogL is not None else None
+        self.x_center = np.array(x_center) if x_center is not None else None
 
         # Calculate average error
         self.err_down = np.asarray(errs[0], dtype=float)
@@ -115,7 +121,8 @@ class Qlf_data:
         self.covariance = covariance
 
 
-def rebin_data(x, y, y_err, min_Lbol, max_Lbol, bin_width=0.5, return_widths=False):
+def rebin_data(x, y, y_err, min_Lbol, max_Lbol, bin_width=0.5, return_widths=False,
+               return_centers=False):
     """
     Groups data into bins and calculates weighted average and PURE statistical error.
     Does NOT apply clipping, as that is handled by the Qlf_data class.
@@ -126,7 +133,14 @@ def rebin_data(x, y, y_err, min_Lbol, max_Lbol, bin_width=0.5, return_widths=Fal
     0.04 dex at z=3). The fitted-bin Poisson likelihood is width-independent
     (the width cancels), but the bright-end NON-DETECTION penalty is not — see
     BAQARO_QLF_NONDET_TRUE_WIDTH.
+
+    ``return_centers=True`` additionally returns the bin centres (after the
+    widths, if those are requested too). The returned abscissae are the
+    centres unless BAQARO_QLF_X_BARYCENTRE is on, in which case they are the
+    inverse-variance-weighted barycentres of the points in each bin, i.e. the
+    same weights as the bin value.
     """
+    barycentre = _likelihood_fix_enabled("BAQARO_QLF_X_BARYCENTRE")
     if globals().get("_QLF_PRECISE_CUT", False):
         # An env-var faint threshold is active: snap the bin grid start to the
         # bin_width grid so the requested min_Lbol is honored at 0.5-dex
@@ -145,9 +159,7 @@ def rebin_data(x, y, y_err, min_Lbol, max_Lbol, bin_width=0.5, return_widths=Fal
     # (BIN_WIDTH=0.5) does not need changing.
     end_data = float(np.max(x))
     if end_data <= start:
-        if return_widths:
-            return (np.array([]), np.array([]), np.array([]), np.array([]))
-        return np.array([]), np.array([]), np.array([])
+        return (np.array([]),) * (3 + int(return_widths) + int(return_centers))
     # Full 0.5-dex edges from start up to (but not exceeding) end_data:
     full_edges = np.arange(start, end_data, bin_width)
     # DEGENERATE TOP SLIVER:
@@ -160,7 +172,7 @@ def rebin_data(x, y, y_err, min_Lbol, max_Lbol, bin_width=0.5, return_widths=Fal
     # BAQARO_QLF_MERGE_TOP_SLIVER=1 merges such a sliver into the previous bin
     # (replace the last full edge with max(x) instead of appending), giving a
     # top bin of width ~bin_width.
-    # Default ON (the adopted fiducial, `qcc_ck22final_v1`, was fitted with the
+    # Default ON (the adopted fiducial was fitted with the
     # merge): the top partial-width sliver bin is merged into the previous full
     # bin. Override with BAQARO_QLF_MERGE_TOP_SLIVER=0; that changes the data
     # vector, so tag the chain.
@@ -179,6 +191,7 @@ def rebin_data(x, y, y_err, min_Lbol, max_Lbol, bin_width=0.5, return_widths=Fal
         bins = full_edges
     
     x_binned = []
+    x_center_binned = []
     y_binned = []
     y_err_binned = []
     dlogL_binned = []   # TRUE width of each surviving bin (the top one can be
@@ -212,20 +225,29 @@ def rebin_data(x, y, y_err, min_Lbol, max_Lbol, bin_width=0.5, return_widths=Fal
                 weighted_mean_y = np.mean(current_y)
                 stat_err = np.mean(current_err)
 
-            # 2. X position: bin CENTER (equally-spaced points at the 0.5-dex
-            # grid). Previously the data barycenter (np.mean(current_x)), which
-            # made the inference-ready points unevenly spaced and bunched at the
-            # bright end (the steep QLF pulls each bin's barycenter to its faint
-            # edge). The bin center pairs naturally with the bin-averaged Phi.
-            x_binned.append(0.5 * (bins[i - 1] + bins[i]))
+            # 2. X position: bin CENTER by default (equally-spaced points on the
+            # 0.5-dex grid). Previously the plain data mean (np.mean(current_x)).
+            # With BAQARO_QLF_X_BARYCENTRE the point sits at the barycentre of
+            # the bin's points under the SAME inverse-variance weights as the
+            # bin value, which is where that weighted mean of log Phi is
+            # measured: the steep QLF pulls it 0.06-0.12 dex faint of the
+            # centre, so the centre biases the bright-end data vector high.
+            center = 0.5 * (bins[i - 1] + bins[i])
+            if barycentre and sum_weights > 0:
+                x_binned.append(np.sum(current_x * weights) / sum_weights)
+            else:
+                x_binned.append(center)
+            x_center_binned.append(center)
             y_binned.append(weighted_mean_y)
             y_err_binned.append(stat_err)
             dlogL_binned.append(bins[i] - bins[i - 1])
 
+    out = [np.array(x_binned), np.array(y_binned), np.array(y_err_binned)]
     if return_widths:
-        return (np.array(x_binned), np.array(y_binned), np.array(y_err_binned),
-                np.array(dlogL_binned))
-    return np.array(x_binned), np.array(y_binned), np.array(y_err_binned)
+        out.append(np.array(dlogL_binned))
+    if return_centers:
+        out.append(np.array(x_center_binned))
+    return tuple(out)
 
 
 # --- CONFIG ---
@@ -263,9 +285,8 @@ min_Lbol_binned_default = 46.0
 #                                override is honored exactly (see below).
 _qlf_min_floor = os.environ.get("BAQARO_QLF_MIN_LBOL_FLOOR", "").strip()
 _qlf_min_shift = float(os.environ.get("BAQARO_QLF_MIN_LBOL_SHIFT", "0.0"))
-# Default: the per-z faint floors the adopted fiducial (`qcc_ck22final_v1`) was
-# fitted with — z=2/3 at 45.0, z=4/5 at 45.5, z=6/7 at the dict's 46.0 (41
-# fitted QLF points). Override with an explicit string, or
+# Default: the per-z faint floors the adopted fiducial was fitted with —
+# z=2/3 at 45.0, z=4/5 at 45.5, z=6/7 at the dict's 46.0. Override with an explicit string, or
 # BAQARO_QLF_MIN_LBOL_PER_Z= (any empty value) to fall back to the dict above.
 # Applied LAST (overrides FLOOR/SHIFT for the listed z).
 _qlf_min_per_z = os.environ.get(
@@ -370,7 +391,9 @@ for _zk in _SHEN_FIT_Z:
 
 # z=7 data: no Shen+20 CSV, hardcoded from Matsuoka+2023
 _z7_x   = np.array([47.23480608, 46.96544608, 46.74340608])
-_z7_y   = np.array([-9.38791512, -9.00901749, -8.64781748]) + 0.9  # +0.9 dex shift to roughly account for obscuration (not applied to lower-z Shen+20 data, which is already corrected)
+# Shift size: BAQARO_QLF_Z7_SHIFT (dex, default 0.9) -- an experiment knob only.
+_Z7_SHIFT = float(os.environ.get("BAQARO_QLF_Z7_SHIFT", "0.9"))
+_z7_y   = np.array([-9.38791512, -9.00901749, -8.64781748]) + _Z7_SHIFT  # +0.9 dex shift to roughly account for obscuration (not applied to lower-z Shen+20 data, which is already corrected)
 _z7_err = np.array([0.14061851, 0.09378318, 0.17542861])
 _z7_fit_params = [-5.452, my_utils.to_ergs(11.978), 1.509, 1.509]
 
@@ -413,8 +436,9 @@ for key, params in z_params.items():
 
     # 3. REBIN DATA
     min_Lbol_binned = min_Lbol_binned_per_z.get(key, min_Lbol_binned_default)
-    x_binned, y_binned, dy_binned, dlogL_binned = rebin_data(
-        x_obs, y_obs, dy_obs, min_Lbol_binned, max_Lbol_binned, BIN_WIDTH, return_widths=True)
+    x_binned, y_binned, dy_binned, dlogL_binned, xc_binned = rebin_data(
+        x_obs, y_obs, dy_obs, min_Lbol_binned, max_Lbol_binned, BIN_WIDTH, return_widths=True,
+        return_centers=True)
     
     
     # 4. STORE
@@ -430,9 +454,10 @@ for key, params in z_params.items():
         y_data=y_binned, 
         errs=[dy_binned, dy_binned], 
         label=label_str,
-        log_L_axis=log_L_axis, 
+        log_L_axis=log_L_axis,
         log_qlf_fit=log_qlf_fit,
         dlogL=dlogL_binned,
+        x_center=xc_binned,
     )
 
     data_qlf_global_sys_err_binned[key] = Qlf_data(
@@ -444,6 +469,7 @@ for key, params in z_params.items():
         log_L_axis=log_L_axis,
         log_qlf_fit=log_qlf_fit,
         dlogL=dlogL_binned,
+        x_center=xc_binned,
     )
 
 
@@ -459,8 +485,9 @@ data_qlf_global_raw[_z7_key] = Qlf_data(
 )
 
 _z7_min_Lbol = min_Lbol_binned_per_z.get(_z7_key, min_Lbol_binned_default)
-_z7_xb, _z7_yb, _z7_eb, _z7_wb = rebin_data(
-    _z7_x, _z7_y, _z7_err, _z7_min_Lbol, max_Lbol_binned, BIN_WIDTH, return_widths=True)
+_z7_xb, _z7_yb, _z7_eb, _z7_wb, _z7_cb = rebin_data(
+    _z7_x, _z7_y, _z7_err, _z7_min_Lbol, max_Lbol_binned, BIN_WIDTH, return_widths=True,
+    return_centers=True)
 
 _z7_L_axis, _z7_qlf_fit = create_qlf_Lbol_from_fit(
     _z7_fit_params, lowest_logL=44., highest_logL=49., n_points=100
@@ -468,14 +495,18 @@ _z7_L_axis, _z7_qlf_fit = create_qlf_Lbol_from_fit(
 data_qlf_global_binned[_z7_key] = Qlf_data(
     x_data=_z7_xb, y_data=_z7_yb, errs=[_z7_eb, _z7_eb],
     label="Matsuoka+23 z=7", log_L_axis=_z7_L_axis, log_qlf_fit=_z7_qlf_fit,
-    dlogL=_z7_wb,
+    dlogL=_z7_wb, x_center=_z7_cb,
 )
 data_qlf_global_sys_err_binned[_z7_key] = Qlf_data(
     x_data=_z7_xb, y_data=_z7_yb, errs=[_z7_eb, _z7_eb],
     label="Matsuoka+23 z=7", systematic_err=SYS_ERR_FLOOR,
     log_L_axis=_z7_L_axis, log_qlf_fit=_z7_qlf_fit,
-    dlogL=_z7_wb,
+    dlogL=_z7_wb, x_center=_z7_cb,
 )
+if _likelihood_fix_enabled("BAQARO_QLF_X_BARYCENTRE"):
+    print("[qlf_obs_data] BAQARO_QLF_X_BARYCENTRE on: binned QLF points at the "
+          "inverse-variance-weighted barycentre of each bin (x_center keeps the "
+          "bin centre). CHANGES the likelihood - tag chains via BAQARO_MCMC_NOTES.")
 
 
 

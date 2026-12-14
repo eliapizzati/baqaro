@@ -22,9 +22,6 @@ import numpy as np
 from matplotlib import pyplot as plt
 from matplotlib.ticker import AutoMinorLocator
 
-from baqaro.core_functions.bh_accretion import (
-    get_madau_efficiency_epsilon,
-)
 
 from baqaro.plotting_paper import plot_config
 from baqaro.plotting_common.plot_config import save_fig, maybe_show
@@ -53,9 +50,19 @@ fig, ax = plt.subplots(1, 1, figsize=(6.0, 2.6))
 # variant), so the lunate epsilon has to be given as the literal U+03F5 glyph.
 EPS = "ϵ"
 
-eps = get_madau_efficiency_epsilon(eta, rad_efficiency=rad_efficiency_base)
+# The model's radiative efficiency, drawn from the engine's own effective_efficiency at the
+# fiducial's settings: the Madau+14 spin law times min(1, eta/eta_crit) below the fiducial
+# eta_crit (2026-10-26; with the regime off this is the plain Madau+14 curve). One solid line,
+# deliberately not labelled as a separate regime.
+from baqaro.core_functions.bh_accretion import effective_efficiency  # noqa: E402
+from baqaro.utils import fiducial as _fid  # noqa: E402
+eps = effective_efficiency(eta, rad_efficiency_base, "madau+", _fid.ADAF_ETA_CRIT)
 ax.plot(log_eta, eps, color="black", lw=2.0,
         label=r"$%s(\eta_\mathrm{acc})$ model" % EPS)
+# The Madau+14 spin law alone (no low-eta suppression), dashed, for reference.
+eps_madau = effective_efficiency(eta, rad_efficiency_base, "madau+", 0.0)
+ax.plot(log_eta, eps_madau, color="black", lw=1.4, ls="--",
+        label="Madau et al. (2014)")
 
 # Reference: constant base efficiency.
 ax.axhline(rad_efficiency_base, ls=":", lw=1.5, color="black",

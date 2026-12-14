@@ -20,7 +20,7 @@ import numpy as np
 from baqaro.emulation.loading_helpers import load_emulators
 from baqaro.plotting_common.plot_config import fig_ext
 from baqaro.inference.comparison_config import (
-    RUNS, name_file, short_name, path_out, source_dir, notes_suffix, mcmc_path, load_flat_samples,
+    RUNS, run_identity, short_name, path_out, source_dir, notes_suffix, mcmc_path, load_flat_samples,
     comparison_plots_dir,
 )
 
@@ -41,7 +41,7 @@ MANUAL_BURN_IN = 2000  # 10k-step chains often don't reach 50*tau → autocorr f
 # LOAD ONE EMULATOR (for param names/ranges)
 # ==========================================
 emulator_flags = {"qlf": True, "bhmf": False, "cerdf": False, "qhmf": False}
-emulators = load_emulators(path_out, name_file, emulator_flags)
+emulators = load_emulators(path_out, run_identity, emulator_flags)
 
 _any_emulator = next(v for v in emulators.values() if v is not None)
 param_names = _any_emulator.param_names

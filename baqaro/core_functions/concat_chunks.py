@@ -50,6 +50,16 @@ _STAT_PASSTHROUGH = (
 # ----------------------------------------------------------------------
 # STATS — additive pool of the flat (n_z, n_bins) histograms
 # ----------------------------------------------------------------------
+
+def _fix_combined_name(attrs):
+    """The combined file's ``name_file`` (and its hash): chunk 0's copied attrs carry ``_chunk0ofN`` in the
+    subset slot; the combined product is chunk-free (2026-11-19, bounded names: the name hash must match)."""
+    if "name_file" in attrs:
+        from baqaro.utils.run_identity import name_hash
+        nf = re.sub(r"_chunk\d+of\d+(?=_|$)", "", str(attrs["name_file"]), count=1)
+        attrs["name_file"] = nf
+        attrs["name_hash"] = name_hash(nf)
+
 def _pool_logdensity(arrays):
     """Un-log, sum densities (float64), re-log with -inf empty-bin convention."""
     acc = None
@@ -87,6 +97,7 @@ def combine_stats(chunk_paths, out_path, verbose=True):
             g.attrs[k] = v
         _tag = re.sub(r"_chunk\d+of\d+$", "", str(prov.get("subset_tag", "")))
         g.attrs["subset_tag"] = _tag
+        _fix_combined_name(g.attrs)
         g.attrs["engine"] = "main_evolution_chunked_combined"
         g.attrs["combined_n_chunks"] = len(chunk_paths)
         # Strip chunk-0-SPECIFIC keys. The block
@@ -270,12 +281,20 @@ def write_dense_bh_evolution(catalog_paths, snaps, redshifts, ages, dts, params,
         if "time_step_for_accretion_Myr" in params:
             pg.create_dataset("time_step_for_accretion",
                               data=float(params["time_step_for_accretion_Myr"]))
+        # ADAF regime + budget (2026-10-25): what main_evolution.py writes, so the
+        # DRW / export tools' `source_adaf_eta_crit` reads a combined file the same way.
+        if "adaf_eta_crit" in params:
+            pg.create_dataset("adaf_eta_crit", data=float(params["adaf_eta_crit"]))
+        if "adaf_mass_budget" in params:
+            pg.create_dataset("adaf_mass_budget", data=str(params["adaf_mass_budget"]))
 
         # provenance mirror (chunk-free).
         prov = out.create_group("provenance")
         for k, v in params.items():
             prov.attrs[k] = v
         prov.attrs["subset_tag"] = grp.attrs["tag"]
+        _fix_combined_name(prov.attrs)
+        _fix_combined_name(out.attrs)
         prov.attrs["engine"] = "main_evolution_chunked_combined"
         prov.attrs["combined_n_chunks"] = len(catalog_paths)
     os.replace(tmp, out_path)
@@ -313,6 +332,7 @@ def combine_merger(chunk_paths, out_path, verbose=True):
             out.attrs[k] = v
         out.attrs["combined_n_chunks"] = len(chunk_paths)
         out.attrs.pop("multinode_chunk_id", None)
+        _fix_combined_name(out.attrs)
     os.replace(tmp, out_path)
     if verbose:
         n_ev = sum(len(a) for a in parts["z"])
@@ -366,6 +386,13 @@ def main():
             raise SystemExit(
                 f"concat_chunks: missing {kind} chunk files:\n  " + "\n  ".join(missing))
 
+    # bounded combined names (utils/run_identity.py, 2026-11-19): checked with the ".tmp" this module writes
+    # first, and recorded in the name index when compacted
+    from baqaro.utils.run_identity import check_basename
+    _outs = [combined[k] for k in ("stats", "catalog", "merger", "bh_evolution")]
+    for _p in _outs:
+        check_basename(_p, extra=len(".tmp"))
+    combined["run_identity"].register(path_out, *_outs)
     print(f"Combining {n_chunks} multinode chunks -> {combined['name_file']}")
     combine_all(chunk_path_sets=chunk_path_sets, combined_paths=combined,
                 identity=identity, source_dir=source_dir)

@@ -63,7 +63,9 @@ def set_logger(path=None, print_to_console=True):
     if path is None:
         return logger
     else:
-        # Create a file handler
+        # Create a file handler (and its directory, on a fresh output tree)
+        import os
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         file_handler = logging.FileHandler(path)
         file_handler.setLevel(logging.INFO)
         file_handler.setFormatter(formatter)

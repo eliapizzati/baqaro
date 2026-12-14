@@ -189,10 +189,11 @@ with h5py.File(path_file_full_history_fid, "r",
     # massthr13.5 z=2 FH file, pinned by storage id and forced with mode=explicit
     # so the layout is identical across re-renders (no need to set
     # BAQARO_PAPER_LC_IDS). Cell order is row-major (TL, TM, TR, BL, BM, BR):
-    # top row (~1e9 Msun): 271713, 484, 6594 (logM 9.03/9.15/9.03); bottom row
-    # (~1e8 Msun): 74375, 17924, 2131 (logM 8.14/8.07/8.01). They were selected
-    # from the `both`-band overview gallery (BAQARO_PAPER_LC_GALLERY_BAND=both).
-    DEFAULT_LC_IDS = "271713,484,6594,74375,17924,2131"
+    # top row (~1e9 Msun): 7749, 484, 15762 (logM 9.12/9.14/9.06); bottom row (~1e8 Msun):
+    # 30969, 69746, 40330 (logM 8.10/8.17/8.14). Hand-picked 2026-10-26 for the "lfz7 wind" fiducial
+    # (qcclfz7_adaf003_K22_v1, v2 trees, clipboost) from the galleries in
+    # figures_paper/tests/ (BAQARO_PAPER_LC_MODE=gallery, bands both/top/bot).
+    DEFAULT_LC_IDS = "7749,484,15762,30969,69746,40330"
     mode = os.environ.get("BAQARO_PAPER_LC_MODE", "explicit").strip().lower()
     _explicit_ids = os.environ.get("BAQARO_PAPER_LC_IDS", DEFAULT_LC_IDS).strip()
     rank_source = os.environ.get("BAQARO_PAPER_LC_RANK_SOURCE", "all").strip().lower()

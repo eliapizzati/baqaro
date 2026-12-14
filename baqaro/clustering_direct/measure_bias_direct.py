@@ -51,10 +51,11 @@ import numpy as np
 import h5py
 
 from baqaro.plotting_common.load_data_to_plot import (
-    path_file, load_simulation_metadata, source_dir, simulation_name,
+    path_file, load_simulation_metadata, source_dir,
     snapshot_index_for_redshift,
 )
-from baqaro.utils.my_dir import get_output_path, get_input_path_HBT_data
+from baqaro.utils.my_dir import get_output_path
+from baqaro.core_functions.hbt_catalogue import open_hbt
 from baqaro.clustering_direct.cache_provenance import (
     provenance_dict, require_full_catalogue,
 )
@@ -70,10 +71,7 @@ def read_full_positions(true_snap):
     float32 (one sequential read, chunked), so all L-bins can be indexed in
     memory. Far faster than repeated scattered fancy reads of ~1e5-1e6 rows from
     the multi-GB chunked dataset."""
-    template = os.path.join(get_input_path_HBT_data(source_dir), simulation_name,
-                            "HBT_compressed", "OrderedSubSnap_{snap_nr:03d}.hdf5")
-    with h5py.File(template.format(snap_nr=int(true_snap)), "r",
-                   rdcc_nbytes=256 * 1024 * 1024, rdcc_nslots=10007) as f:
+    with open_hbt(true_snap, source=source_dir) as f:
         dset = f["Subhalos/ComovingAveragePosition"]      # (N, 3) float64
         N = dset.shape[0]
         pos = np.empty((N, 3), dtype=np.float32)
@@ -90,11 +88,8 @@ def read_reference_ids(true_snap, logm_lo, logm_hi, ref_max, rng):
     raw window is 10**(logM-10). Sequential chunked reads of Mbound+death only
     (positions are indexed later from the already-in-RAM pos_full). Returns
     (global_ids, n_in_window)."""
-    template = os.path.join(get_input_path_HBT_data(source_dir), simulation_name,
-                            "HBT_compressed", "OrderedSubSnap_{snap_nr:03d}.hdf5")
     raw_lo, raw_hi = 10.0 ** (logm_lo - 10.0), 10.0 ** (logm_hi - 10.0)
-    with h5py.File(template.format(snap_nr=int(true_snap)), "r",
-                   rdcc_nbytes=256 * 1024 * 1024, rdcc_nslots=10007) as f:
+    with open_hbt(true_snap, source=source_dir) as f:
         mb_d = f["Subhalos/Mbound"]; dz_d = f["Subhalos/SnapshotIndexOfDeath"]
         N = mb_d.shape[0]
         keep = np.empty(N, dtype=bool)

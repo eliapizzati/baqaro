@@ -8,9 +8,10 @@ median ± 16/84% of the JOINT (last) run.
 
 DATA — the chains come from the MCMC fiducial pinned in
 ``plotting_paper/fiducial_data.py`` (``MCMC_FIDUCIAL`` → ``name_file_mcmc`` +
-``mcmc_notes``): the adopted fiducial's inference (``qcc_ck22final_v1``: the
-``ck22final_100k`` chains on the ``clean_z0_g6.21_K22_final_smooth`` emulators). Each run's
-chain is ``{mcmc_dir}/mcmc_{name_file_mcmc}_{active}_{mcmc_notes}.h5`` where
+``mcmc_notes``): the adopted fiducial's inference (``qcclfz7_adaf003_K22_v1``: the
+``adaf003lfz7_100k`` chains on the ``adaf003_z0_g6.21_K22_smooth`` emulators). Each run's
+chain is ``run_identity_mcmc.mcmc_file(path_out, active, mcmc_notes)`` (the bounded name
+``mcmc_{name_file_mcmc}_{active}_{mcmc_notes}.h5`` when it fits) where
 ``active`` is the ``+``-joined likelihood tag. Override the selection with
 ``BAQARO_PAPER_MCMC_<X>``.
 
@@ -33,8 +34,8 @@ from matplotlib.patches import Patch
 from matplotlib.lines import Line2D
 
 from baqaro.plotting_paper.fiducial_data import (
-    name_file_mcmc,
-    mcmc_dir,
+    run_identity_mcmc,
+    path_out,
     mcmc_notes,
     RESOLVED as _PAPER_RESOLVED,
 )
@@ -114,10 +115,8 @@ print(f"Fiducial ({FIDUCIAL_BESTFIT}): {dict(zip(param_names, fid_values))}")
 # ==============================================================================
 loaded_runs = []
 for run in RUNS:
-    mcmc_filename = f"mcmc_{name_file_mcmc}_{run['active']}"
-    if mcmc_notes:
-        mcmc_filename += f"_{mcmc_notes}"
-    mcmc_path = f"{mcmc_dir}/{mcmc_filename}.h5"
+    # bounded chain name (utils/run_identity.py), resolved against an existing pre-rule chain
+    mcmc_path = run_identity_mcmc.mcmc_file(path_out, run["active"], mcmc_notes or None)
 
     if not os.path.exists(mcmc_path):
         print(f"WARNING: {mcmc_path} not found — skipping '{run['label']}'")

@@ -8,8 +8,13 @@ One 2-panel figure ``cosmic_bhmd`` (z=0 companion layout to ``local_relations``)
     compilation (Marconi04 / MerloniHeinz08 / Trinity23 / Shankar13 / Shen20).
   * RIGHT — cosmic BH accretion-rate density rho_dot_BH(z) [M_sun/yr/cMpc^3]:
     the Soltan / luminosity-based estimate (mass-growth (1-eps)*Mdot_acc, black)
-    with the direct d(rho_BH)/dt as a cross-check (grey dashed). Model-only (no
-    BHAR obs dataset in the repo yet).
+    over the observational compilation (Shen20 bolometric QLF, Aird15 / Ananna19 /
+    Ueda14 X-ray, Yang23 mid-IR). The observed values integrate luminosity
+    functions, so the model curve is built from L_bol in the same way. Below
+    eta_crit the fiducial dims the light but not the growth, so this estimate is
+    below the mass the BHs actually accrete at low z (0.26 dex at z = 0, 0.12 at
+    z = 1, <~0.05 at z >= 2), and integrating it gives less than the growth of
+    rho_BH in the left panel there.
 
 Both quantities use a **logM_BH in [6,10] window**, matching the mass range of
 the observational compilations; on a subsampled run it also keeps the sums from

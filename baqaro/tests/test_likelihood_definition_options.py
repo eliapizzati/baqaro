@@ -118,6 +118,9 @@ def _run_loader(env_extra):
               "BAQARO_QLF_MIN_LBOL_FLOOR", "BAQARO_QLF_MIN_LBOL_SHIFT",
               "BAQARO_QLF_MIN_LBOL_PER_Z"):
         env.pop(k, None)
+    # These options predate the 2026-10-22 likelihood corrections, which are the
+    # bare default since the 2026-10-25 flip: evaluate them on the audit-era path.
+    env["BAQARO_LIKELIHOOD_FIXES"] = "0"
     env.update(env_extra)
     out = subprocess.run([sys.executable, "-c", _SNIPPET], env=env,
                          capture_output=True, text=True, check=True).stdout

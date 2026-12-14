@@ -122,6 +122,8 @@ BHMF_OBS_MARKERS = {
     "Wu": "^",            # Wu, J. et al. 2022 (z~6)
     "Matthee": "D",       # Matthee et al. 2024 (JWST LRD, z~5)
     "Taylor": "X",        # Taylor et al. 2025 (JWST BLAGN, 3.5<z<6)
+    "Geris": "*",         # Geris et al. 2026 (JADES stacks, 3<z<5)
+    "Fei": "p",           # Fei et al. 2026 (GLIMPSE lensed BLAGN, 4.5<z<7)
     "Kelly&Shen13": "v",  # Kelly & Shen 2013
 }
 BHMF_OBS_DEFAULT_MARKER = "s"

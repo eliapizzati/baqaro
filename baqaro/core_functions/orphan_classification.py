@@ -19,13 +19,49 @@ import numpy as np
 
 __all__ = [
     "KNOWN_SCHEMES",
+    "INT32_WRAP",
     "classify_orphans",
     "open_snap",
     "per_snap_groupby",
     "read_field_at_snap_per_orphan",
+    "snapshot_file_exists",
+    "unwrap_track_ids",
 ]
 
 KNOWN_SCHEMES = ("old", "new")
+INT32_WRAP = 2 ** 32
+
+
+def unwrap_track_ids(ids, n_tracks=None, name="pointer"):
+    """Undo the 32-bit wrap of an HBT pointer column.
+
+    HBT-HERONS writes ``SinkTrackId`` through a 32-bit integer: every sink
+    target with TrackId >= 2^31 is stored as ``id - 2^32``, i.e. as a negative
+    number below -1 (verified 2026-09-05 on L2800N10080: at snapshot 144 the
+    int64 column has 0 values >= 2^31 and 26,739,653 values < -1, while
+    DescendantTrackId / NestedParentTrackId hold their 794M / 60M ids >= 2^31
+    correctly; same pattern at snapshots 78, 90 and 107, none below 71 where
+    no id reaches 2^31). Boxes with fewer than 2^31 tracks are unaffected.
+
+    Returns ``(ids, n_wrapped)``: the input itself when nothing is wrapped,
+    otherwise an int64 copy with ``2^32`` added to every value below -1. With
+    ``n_tracks`` given, an unwrapped value outside ``[0, n_tracks)`` raises,
+    since that would mean the negative values were not a wrap.
+    """
+    ids = np.asarray(ids)
+    wrapped = ids < -1
+    n_wrapped = int(wrapped.sum())
+    if n_wrapped == 0:
+        return ids, 0
+    out = ids.astype(np.int64, copy=True)
+    out[wrapped] += INT32_WRAP
+    if n_tracks is not None:
+        bad = out[wrapped]
+        if (bad < 0).any() or (bad >= n_tracks).any():
+            raise ValueError(
+                f"{name}: {n_wrapped:,d} values below -1 are not a 32-bit wrap "
+                f"(unwrapped range {bad.min():,d}..{bad.max():,d} vs {n_tracks:,d} tracks)")
+    return out, n_wrapped
 
 
 # -----------------------------------------------------------------------------
@@ -62,8 +98,15 @@ def per_snap_groupby(snap_per_item, item_idx=None):
         yield int(s), idx_sorted[cuts[k]:cuts[k + 1]]
 
 
+def snapshot_file_exists(template, snap):
+    """True if the catalogue file for ``snap`` exists on disk."""
+    import os
+    return os.path.exists(template.format(snap_nr=int(snap)))
+
+
 def read_field_at_snap_per_orphan(template, orphan_rows, snap_per_orphan,
-                                  field_name, default=-1, desc=None):
+                                  field_name, default=-1, desc=None,
+                                  missing_snap="raise", skipped=None):
     """
     For each orphan in ``orphan_rows``, look up the value of
     ``Subhalos/{field_name}`` at its OWN snapshot (``snap_per_orphan``,
@@ -72,13 +115,31 @@ def read_field_at_snap_per_orphan(template, orphan_rows, snap_per_orphan,
     Used to read NestedParentTrackId at each orphan's death snapshot
     (or analogous per-orphan-per-snap lookups). Performs one full-column
     read per unique snapshot value.
+
+    ``missing_snap`` controls what happens when the catalogue file for a
+    snapshot is absent (the L2800N10080 copy on IGM holds only snaps 0..71
+    plus the anchors 78, 90, 107, 144, while orphans die at every one of the
+    145 outputs):
+
+      * ``"raise"`` (default, production behaviour) -- the h5py open fails.
+      * ``"skip"``  -- those orphans keep ``default`` and the (snap, n_rows)
+        pairs are appended to the ``skipped`` list when one is supplied, so
+        the caller can report coverage. Only diagnostics should use this:
+        a skipped NestedParent lookup silently turns "nest fall-through"
+        into "lost".
     """
     from tqdm import tqdm
+    if missing_snap not in ("raise", "skip"):
+        raise ValueError(f"missing_snap={missing_snap!r}; expected 'raise' or 'skip'")
     n = orphan_rows.size
     result = np.full(n, default, dtype=np.int64)
     desc_label = desc or f"reading {field_name}"
     for s, group in tqdm(list(per_snap_groupby(snap_per_orphan)), desc=desc_label):
         if s < 0:
+            continue
+        if missing_snap == "skip" and not snapshot_file_exists(template, s):
+            if skipped is not None:
+                skipped.append((int(s), int(group.size)))
             continue
         with open_snap(template, s) as f:
             n_at_s = f["Subhalos/TrackId"].shape[0]
@@ -87,6 +148,7 @@ def read_field_at_snap_per_orphan(template, orphan_rows, snap_per_orphan,
         valid = rows < n_at_s
         if valid.any():
             result[group[valid]] = col[rows[valid]]
+    result, _ = unwrap_track_ids(result, name=field_name)
     return result
 
 
@@ -95,7 +157,7 @@ def read_field_at_snap_per_orphan(template, orphan_rows, snap_per_orphan,
 # -----------------------------------------------------------------------------
 
 def classify_orphans(scheme, sink_id, desc_id, nest_id_final, snap_death,
-                     snap_sink, *, template=None):
+                     snap_sink, *, template=None, nest_at_death=None):
     """
     Classify orphans under the chosen merger scheme.
 
@@ -104,9 +166,17 @@ def classify_orphans(scheme, sink_id, desc_id, nest_id_final, snap_death,
     scheme : "old" | "new"
     sink_id, desc_id, nest_id_final : (N,) int arrays at the final snapshot
     snap_death, snap_sink : (N,) int arrays
-    template : str, only required for ``scheme="new"`` -- catalog path
-        format string used to read NestedParentTrackId at each orphan's
-        death snap (a single per-snap pass over the catalogue).
+    template : str, required for ``scheme="new"`` unless ``nest_at_death``
+        is given -- catalog path format string used to read
+        NestedParentTrackId at each orphan's death snap (a single per-snap
+        pass over the catalogue, which needs the file of every death snap).
+    nest_at_death : (N,) int array, optional
+        Precomputed NestedParentTrackId-at-death (-1 where unset). When
+        supplied for ``scheme="new"`` the per-snap pass is skipped. The
+        production ``merger_trees_*_instant_new/merger_track_ids.npy`` is
+        exactly this array on the rows where ``sink_id == desc_id == -1``,
+        so an audit can reuse it on a machine that lacks some snapshot
+        files.
 
     Returns
     -------
@@ -126,6 +196,17 @@ def classify_orphans(scheme, sink_id, desc_id, nest_id_final, snap_death,
     if scheme not in KNOWN_SCHEMES:
         raise ValueError(f"Unknown scheme {scheme!r}; expected one of {KNOWN_SCHEMES}")
 
+    # Defensive: pointer columns of the 10k catalogue can carry 32-bit-wrapped
+    # ids (see unwrap_track_ids). Cheap when nothing is wrapped (no copy).
+    n_tracks = np.asarray(sink_id).shape[0]
+    sink_id, n_w = unwrap_track_ids(sink_id, n_tracks, "SinkTrackId")
+    if n_w:
+        print(f"  classify_orphans: unwrapped {n_w:,d} 32-bit-wrapped SinkTrackId values")
+    desc_id, _ = unwrap_track_ids(desc_id, n_tracks, "DescendantTrackId")
+    nest_id_final, _ = unwrap_track_ids(nest_id_final, n_tracks, "NestedParentTrackId")
+    if nest_at_death is not None:
+        nest_at_death, _ = unwrap_track_ids(nest_at_death, n_tracks, "nest_at_death")
+
     is_orphan = snap_death != -1
     sink_mask = is_orphan & (sink_id != -1)
     desc_mask = is_orphan & (sink_id == -1) & (desc_id != -1)
@@ -135,9 +216,19 @@ def classify_orphans(scheme, sink_id, desc_id, nest_id_final, snap_death,
 
     if scheme == "old":
         nest_id_used = nest_id_final
+    elif nest_at_death is not None:
+        nest_at_death = np.asarray(nest_at_death)
+        if nest_at_death.shape != nest_id_final.shape:
+            raise ValueError(
+                f"nest_at_death has shape {nest_at_death.shape}, expected "
+                f"{nest_id_final.shape} (one entry per final-snap row)")
+        rows = np.flatnonzero(need_nest_mask)
+        nest_id_used = np.full_like(nest_id_final, -1)
+        nest_id_used[rows] = nest_at_death[rows]
     else:
         if template is None:
-            raise ValueError("scheme='new' requires a catalog ``template``")
+            raise ValueError("scheme='new' requires a catalog ``template`` "
+                             "or a precomputed ``nest_at_death`` array")
         # Per-snap pass: NestedParentTrackId at each orphan's death snap.
         # We widen the lookup to ALL orphans where (sink==-1 & desc==-1),
         # not just those with nest_id_final != -1, so we also catch

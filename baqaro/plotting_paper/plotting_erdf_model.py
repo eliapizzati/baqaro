@@ -13,7 +13,7 @@ Two figures, selected by the module-level flags below:
     established BHs at 9 redshifts — the gap between each curve's
     low-lambda plateau and the F=1 line IS the non-accreting population
     (77% of BHs at z=0). Bottom panel: stacked-area partition of the BH
-    population by activity class (lambda>0.1 / 0<lambda<0.1 /
+    population by activity class (lambda>lam_split / 0<lambda<lam_split /
     non-accreting) vs redshift, densely sampled.
 
     Accounting choices (all measured on the K22 fiducial, 2026-09-01):
@@ -74,7 +74,7 @@ from baqaro.plotting_paper.fiducial_data import (
     path_file,
     path_out,
     max_snap,
-    name_file,
+    run_identity,
     name_file_halos,
     subset_tag,
     load_simulation_metadata,
@@ -82,6 +82,7 @@ from baqaro.plotting_paper.fiducial_data import (
 )
 
 from baqaro.plotting_paper import plot_config
+from baqaro.plotting_common.load_data_to_plot import jump_cut_token
 from baqaro.plotting_paper.plot_config import cmap_z, cmap_M
 from baqaro.plotting_common.plot_config import save_fig, maybe_show
 
@@ -101,8 +102,8 @@ CURVE_REDSHIFT_TARGETS = [8.7, 6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.5, 0.0]
 # Bottom panel: dense sampling — every 3rd natural snapshot below this z.
 Z_DENSE_MAX = 9.2
 
-# FLAMINGO round-z insert snaps + small-dt companions (L2800N10080; root
-# CLAUDE.md "anomaly snaps"). Their accretion-rate window walks back a
+# FLAMINGO round-z insert snaps + small-dt companions (L2800N10080, the
+# small-dt "anomaly" snapshots). Their accretion-rate window walks back a
 # different number of snapshots than their neighbours', which biases the
 # zero-rate (non-accreting) fraction by 0.03-0.08 — skip them.
 ANOMALY_SNAPS = {59, 65, 71, 72, 79, 82, 91, 100, 108, 116, 123, 133, 138, 139}
@@ -112,6 +113,12 @@ BIN_EDGES = np.linspace(-6.0, 1.5, 151)
 
 # Rolling-mean window for the stacked-band boundaries (odd; 1 = no smoothing).
 SMOOTH_WINDOW = max(1, int(os.environ.get("BAQARO_ERDF_THEORY_SMOOTH", "3")))
+
+# Split between the two accreting classes of the bottom panel (and the dotted line
+# of the top panel): the ADAF critical Eddington ratio of the fiducial (0.03 since
+# 2026-10-26; below it the luminosity is suppressed), or 0.1 when the regime is off.
+from baqaro.utils import fiducial as _fid  # noqa: E402
+LAM_SPLIT = float(_fid.ADAF_ETA_CRIT) if _fid.ADAF_ETA_CRIT > 0 else 0.1
 RECOMPUTE_CACHE = os.environ.get("BAQARO_ERDF_THEORY_RECOMPUTE", "0") == "1"
 
 
@@ -141,7 +148,7 @@ def _build_erdf_theory_cache(loader, redshifts, snapshots, cache_path):
     print(f"[erdf_theory] cache miss -> single pass over {len(all_snaps)} "
           f"snapshots (curves at {curve_snaps})", flush=True)
 
-    recs = {k: [] for k in ["snap", "z", "n_est", "n_acc", "n001", "n01"]}
+    recs = {k: [] for k in ["snap", "z", "n_est", "n_acc", "n001", "n01", "nsplit"]}
     hist_snaps, hists, unders, overs = [], [], [], []
 
     for i in all_snaps:
@@ -176,6 +183,7 @@ def _build_erdf_theory_cache(loader, redshifts, snapshots, cache_path):
                              if lam_acc.size else 0.0)
         recs["n001"].append(wsum(lam_acc > 0.01, w_acc))
         recs["n01"].append(wsum(lam_acc > 0.1, w_acc))
+        recs["nsplit"].append(wsum(lam_acc > LAM_SPLIT, w_acc))
 
         if i in curve_snaps:
             with np.errstate(divide="ignore"):
@@ -190,6 +198,7 @@ def _build_erdf_theory_cache(loader, redshifts, snapshots, cache_path):
     np.savez(
         cache_path,
         bin_edges=BIN_EDGES,
+        lam_split=LAM_SPLIT,
         **{k: np.array(v) for k, v in recs.items()},
         hist_snaps=np.array(hist_snaps),
         hist=np.array(hists),
@@ -214,8 +223,14 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
     # --------------------------------------------------------------------------
     if plot_model_redshift:
         cache_dir = os.path.join(path_out, "erdf_theory")
-        cache_path = os.path.join(cache_dir, f"erdf_theory_cache_{name_file}.npz")
-        if RECOMPUTE_CACHE or not os.path.exists(cache_path):
+        # named after the run's identity, bounded (utils/run_identity.py; unchanged whenever it fits)
+        cache_path = os.path.join(cache_dir, run_identity.derived_name("erdf_theory_cache_", f"{jump_cut_token()}.npz"))
+        _stale = False
+        if os.path.exists(cache_path):   # caches before 2026-10-26 lack the split column
+            with np.load(cache_path) as _c:
+                _stale = ("nsplit" not in _c.files
+                          or abs(float(_c["lam_split"]) - LAM_SPLIT) > 1e-12)
+        if RECOMPUTE_CACHE or _stale or not os.path.exists(cache_path):
             os.makedirs(cache_dir, exist_ok=True)
             _build_erdf_theory_cache(loader, redshifts, snapshots, cache_path)
         else:
@@ -227,7 +242,7 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
         z_arr = c["z"]
         n_est = c["n_est"]
         f_acc = c["n_acc"] / n_est
-        f01 = c["n01"] / n_est
+        f01 = c["nsplit"] / n_est          # fraction above LAM_SPLIT (name kept from the 0.1 split)
         hist_snaps = c["hist_snaps"]
         hist = c["hist"]
         over = c["over"]
@@ -244,16 +259,20 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
 
         # Per-curve quantitative log (established-BH denominator).
         print("\nBH activity summary (established BHs, HT-weighted)")
-        header = f"{'z':>6} | {'N_est(w)':>11} | {'f_off':>6} {'f>0.01':>7} {'f>0.1':>6}"
+        header = (f"{'z':>6} | {'N_est(w)':>11} | {'f_off':>6} {'f>0.01':>7} "
+                  f"{'f>%g' % LAM_SPLIT:>7} {'f>0.1':>6}")
         print("  " + header)
         print("  " + "-" * len(header))
         for s in hist_snaps:
             k = snap_arr == s
             print(f"  {z_arr[k][0]:6.2f} | {n_est[k][0]:11.4e} | "
                   f"{1 - f_acc[k][0]:6.3f} {c['n001'][k][0] / n_est[k][0]:7.3f} "
-                  f"{f01[k][0]:6.3f}")
+                  f"{f01[k][0]:7.3f} {c['n01'][k][0] / n_est[k][0]:6.3f}")
 
-        X_LO, X_HI = -4.0, 1.4
+        # -6 (2026-10-26, was -4): under the low-eta light suppression (lambda ~ eta^2/eta_crit)
+        # the low-z accreting population reaches lambda ~ 1e-5..1e-6, so the curves only meet
+        # their plateau (the left-edge arrows = accreting fraction) by ~1e-6.
+        X_LO, X_HI = -6.0, 1.4
 
         fig = plt.figure(figsize=(6, 4.9))
         gs = fig.add_gridspec(2, 1, height_ratios=[2.4, 0.7], hspace=0.27,
@@ -278,7 +297,7 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
         ax.text(X_HI - 0.08, 0.90, "all BHs", ha="right", va="top", fontsize=10,
                 color="gray")
         ax.axvline(0.0, color="black", lw=1.5, ls="--", zorder=-10)
-        ax.axvline(-1.0, color="gray", lw=1.2, ls=":", zorder=-10)
+        ax.axvline(np.log10(LAM_SPLIT), color="gray", lw=1.2, ls=":", zorder=-10)
 
         ax.set_yscale("log")
         ax.set_xlim(X_LO, X_HI)
@@ -304,8 +323,8 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
         fig.text(0.5, 0.03, ".", color="white", fontsize=6)
 
         # ---------------- bottom panel: stacked activity partition -----------
-        COL_HI = "#08519c"    # lambda > 0.1
-        COL_MID = "#6baed6"   # 0 < lambda < 0.1
+        COL_HI = "#08519c"    # lambda > LAM_SPLIT
+        COL_MID = "#6baed6"   # 0 < lambda < LAM_SPLIT
         COL_OFF = "#cfcfcf"   # lambda = 0 (non-accreting)
 
         def _smooth(y):
@@ -329,9 +348,11 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
 
         axb.text(3.6, 0.77, r"non-accreting ($\lambda_\mathrm{Edd}=0$)",
                  ha="center", va="center", fontsize=11, color="0.25")
-        axb.text(6.5, 0.575, r"$0<\lambda_\mathrm{Edd}<0.1$",
-                 ha="center", va="center", fontsize=10, color="white")
-        axb.text(6.8, 0.17, r"$\lambda_\mathrm{Edd}>0.1$",
+        # the middle band is narrow and rises with z: tilt the label along it
+        axb.text(1.25, 0.215, r"$0<\lambda_\mathrm{Edd}<%g$" % LAM_SPLIT,
+                 ha="center", va="center", fontsize=9, color="white",
+                 rotation=5, rotation_mode="anchor")
+        axb.text(6.8, 0.17, r"$\lambda_\mathrm{Edd}>%g$" % LAM_SPLIT,
                  ha="center", va="center", fontsize=11, color="white")
 
         # tie-in markers: the redshifts of the curves in the top panel
@@ -356,7 +377,7 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
     if plot_model_halo_rate:
         # This branch reads the FULL halo catalogue and index-aligns it row-for-row
         # to loader.get_Lbol(i). That alignment only holds in full-sim mode — under
-        # a subsample (the current paper fiducial) the full array is ~3.24B halos
+        # a subsample (this figure's K22 run) the full array is ~3.24B halos
         # while the loader is the ~386M subset, so the masks would be meaningless
         # (and the full maxsnap=144 specific-cold array may not even be on disk).
         if subset_tag:

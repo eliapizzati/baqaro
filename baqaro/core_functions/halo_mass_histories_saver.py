@@ -8,9 +8,12 @@ various accretion rate metrics, and persists results to disk in a memory-
 efficient format.
 
 Deliberate modelling choices: per-halo mass is HBT's ``LastMaxMass`` (peak
-mass), merger pointers follow the Sink -> Descendant -> NestedParent fallback
-order, and no central/satellite distinction is made (see the notes at the end
-of this docstring).
+mass) by default -- ``BAQARO_HALO_MASS_DEF`` selects another definition from
+``sim_config.HALO_MASS_DEFS`` (2026-11-06; e.g. ``nested_peak``, the running
+peak of the Mbound summed over the NestedParentTrackId hierarchy, filename
+token ``_mdef_{key}``) -- merger pointers follow the Sink -> Descendant ->
+NestedParent fallback order, and no central/satellite distinction is made (see
+the notes at the end of this docstring).
 
 Pipeline Overview
 -----------------
@@ -41,12 +44,19 @@ Notes
 - HDF5 reads use enlarged chunk cache (128MB) for faster bulk loading
 - Per-halo mass is HBT's ``LastMaxMass`` (peak Mbound up to that snapshot), not
   instantaneous Mbound. This is monotonic along a track, so tidal stripping is
-  invisible and accretion rates are non-negative by construction.
-- HostHaloId / Rank / Depth are NOT loaded: every subhalo is treated identically
-  for BH seeding/accretion, with no central/satellite split.
+  invisible and accretion rates are non-negative by construction. The other
+  definitions (``HALO_MASS_DEFS``) reproduce the two properties the pipeline
+  needs -- a dead track keeps its last resolved mass (``M > 0`` == ever
+  resolved) and re-resolved gaps are bridged -- by a running maximum (``*_peak``
+  keys) or a forward fill (raw keys; their rates can be negative, which every
+  driver clips to "non-accreting").
+- HostHaloId / Rank are NOT loaded: every subhalo is treated identically for BH
+  seeding/accretion, with no central/satellite split. Depth / NestedParentTrackId
+  are read only for the nested definitions (``nested_sum_snapshot``).
 """
 
 import gc
+import json
 import os
 import time
 import uuid
@@ -78,17 +88,16 @@ from baqaro.utils.my_units import mass_units, halo_mass_units_hbt
 # SECTION 1: DATA LOADING
 # =============================================================================
 
-_MERGER_DELAY_MODES = (
-    "instant_old",
-    "instant_new",
-    "simha_cole_default",
-    "simha_cole_calibrated",
-    "no_merge",
+from baqaro.utils.sim_config import (
+    MERGER_DELAY_MODES as _MERGER_DELAY_MODES,
+    canonical_merger_delay_mode, is_merger_delay_mode, merger_mode_family,
 )
 
 
+
 def get_merger_trees(paths, max_snap, *, merger_delay_mode="instant_new",
-                       df_delays_cache_dir=None, source=None, sim=None):
+                       delay_cache_dir=None, source=None, sim=None,
+                       nest_at_death=None):
     """
     Read merger tree arrays from the final snapshot and resolve merger IDs.
 
@@ -114,39 +123,42 @@ def get_merger_trees(paths, max_snap, *, merger_delay_mode="instant_new",
           * ``"instant_new"`` -- NEW-scheme classification: Sink -> Descendant ->
             NestedParent at SnapshotIndexOfDeath. Sunk orphans fire at
             ``SnapshotIndexOfSink``; everything else at ``SnapshotIndexOfDeath``.
-          * ``"simha_cole_default"`` / ``"simha_cole_calibrated"`` --
-            reserved modes, not used for any published product: NEW
-            classification plus a delayed merger time on fall-through
-            orphans, read from an external precomputed delay cache. Orphans
-            whose delayed merger time falls past z=0 are dropped
-            (``merger_track_ids`` becomes -1).
           * ``"no_merge"`` -- NEW classification; ALL fall-through orphans
             dropped (merger_track_ids = -1). Sunk orphans still merge at
             their sink snap.
-    - df_delays_cache_dir: str, optional
-        Directory holding the precomputed ``predicted_delays_max_snap_{N}.npz``
-        used by the reserved ``simha_cole_*`` modes.
-    - source, sim: str | None, optional
-        Which (source, sim) that delay cache belongs to, when its location is
-        resolved from the environment (BAQARO_SOURCE_DIR / BAQARO_SIM). Set
-        these (the saver does) so another simulation's delays are never used.
+    - delay_cache_dir, source, sim: optional
+        Not used by the modes above.
+    - nest_at_death: (N,) int array, optional
+        Precomputed NestedParentTrackId-at-death for the non-``instant_old``
+        modes, forwarded to ``classify_orphans``; skips the per-death-snap
+        catalogue pass. The production ``instant_new`` ``merger_track_ids``
+        array is exactly this on the rows that need it.
 
     Returns
     - dict with keys 'track_ids', 'merger_track_ids',
         'snapshot_indexes_of_birth', 'snapshot_indexes_of_death'.
 
     Notes
-    - The default mode "instant_old" reproduces the legacy fallback order
-      (Sink -> Descendant -> NestedParent at the FINAL snap), which is the
-      inverse of the HBT-HERONS docs' recommendation.
-    - The "instant_new" / "simha_cole_*" / "no_merge" modes share a single
+    - "instant_old" reproduces the legacy fallback order (Sink -> Descendant
+      -> NestedParent at the FINAL snap). HBT-HERONS recommends SinkTrackId
+      for sinking and DescendantTrackId for disruption and for disrupt-then-
+      sink orphans; the Sink-first order departs from that only on the
+      latter subset, where the two pointers agree ~90-98% of the time.
+    - Every mode except "instant_old" shares a single
       classification (see ``orphan_classification.classify_orphans``):
       NestedParentTrackId is read at SnapshotIndexOfDeath, and sunk orphans
       fire at SnapshotIndexOfSink.
     """
-    if merger_delay_mode not in _MERGER_DELAY_MODES:
+    merger_delay_mode = canonical_merger_delay_mode(merger_delay_mode)
+    if not is_merger_delay_mode(merger_delay_mode):
         raise ValueError(f"merger_delay_mode={merger_delay_mode!r} not one of "
-                         f"{_MERGER_DELAY_MODES}")
+                         f"{_MERGER_DELAY_MODES}"
+                         )
+    # A ``_v<N>`` generation tag (sim_config.split_merger_delay_mode) only
+    # names the products; the FAMILY decides the classification below.
+    mode_family = merger_mode_family(merger_delay_mode)
+    if mode_family != merger_delay_mode:
+        print(f"  merger_delay_mode {merger_delay_mode!r}: generation tag on family {mode_family!r}")
 
     # 1. READ FINAL-SNAP FIELDS (always; some modes also need SnapshotIndexOfSink).
     file_path = paths.format(snap_nr=max_snap)
@@ -158,11 +170,24 @@ def get_merger_trees(paths, max_snap, *, merger_delay_mode="instant_new",
         nestedparent_track_ids  = np.asarray(file['Subhalos/NestedParentTrackId'])
         snapshot_indexes_of_birth = np.asarray(file['Subhalos/SnapshotIndexOfBirth'])
         snapshot_indexes_of_death = np.asarray(file['Subhalos/SnapshotIndexOfDeath'])
-        if merger_delay_mode != "instant_old":
+        if mode_family != "instant_old":
             snapshot_indexes_of_sink = np.asarray(file['Subhalos/SnapshotIndexOfSink'])
 
+    # 1b. UNDO THE 32-BIT WRAP OF SinkTrackId (HBT-HERONS stores sink targets
+    #     >= 2^31 as id - 2^32; L2800N10080 has 26.7M such rows at snapshot 144,
+    #     15.1M of them resolved orphans). Found 2026-09-05; every 10k merger
+    #     tree built before that date carries the wrapped targets. Descendant /
+    #     NestedParent are checked too but have never been found wrapped.
+    from baqaro.core_functions.orphan_classification import unwrap_track_ids
+    n_tracks = track_ids.shape[0]
+    sink_track_ids, n_w = unwrap_track_ids(sink_track_ids, n_tracks, "SinkTrackId")
+    if n_w:
+        print(f"  unwrapped {n_w:,d} 32-bit-wrapped SinkTrackId values (ids >= 2^31)")
+    descendant_track_ids, _ = unwrap_track_ids(descendant_track_ids, n_tracks, "DescendantTrackId")
+    nestedparent_track_ids, _ = unwrap_track_ids(nestedparent_track_ids, n_tracks, "NestedParentTrackId")
+
     # 2. LEGACY FALLBACK CHAIN (default mode)
-    if merger_delay_mode == "instant_old":
+    if mode_family == "instant_old":
         # Sink -> Descendant -> NestedParent at FINAL snap.
         # Kept verbatim for backwards compatibility with existing runs.
         print("  Resolving merger history logic (legacy fallback)...")
@@ -182,19 +207,19 @@ def get_merger_trees(paths, max_snap, *, merger_delay_mode="instant_new",
         }
 
     # 3. NEW-SCHEME CLASSIFICATION (per-snap pass to read NestedParent at death).
-    # Reused across instant_new / simha_cole_* / no_merge.
+    # Shared by every mode below.
     from baqaro.core_functions.orphan_classification import classify_orphans
     print("  Classifying orphans under NEW scheme (this triggers a per-snap "
           "NestedParent-at-death pass)...")
     cls = classify_orphans(
         "new", sink_track_ids, descendant_track_ids, nestedparent_track_ids,
         snapshot_indexes_of_death, snapshot_indexes_of_sink,
-        template=paths,
+        template=paths, nest_at_death=nest_at_death,
     )
     target_id_new   = cls['target_id']      # full-N int64
     merger_snap_new = cls['merger_snap']    # full-N int32
 
-    if merger_delay_mode == "instant_new":
+    if mode_family == "instant_new":
         print("  Done.")
         return {
             'track_ids': track_ids,
@@ -203,18 +228,14 @@ def get_merger_trees(paths, max_snap, *, merger_delay_mode="instant_new",
             'snapshot_indexes_of_death': merger_snap_new,
         }
 
-    # 4. DF-DELAY MODES: load predicted_delays cache and override fall-through.
-    #    The cache is aligned with eval_idx of the orbit_state cache (i.e.
-    #    NEW-scheme orphans with a valid target). Fall-through orphans are
-    #    those with channel == 2 (desc) or channel == 3 (nest).
+    # 4. MODES THAT RE-TIME OR DROP THE FALL-THROUGH ORPHANS, i.e. those with
+    #    channel == 2 (desc) or channel == 3 (nest). Orphans not in fall-through
+    #    (sunk or lost) keep their NEW-scheme target/snap.
     target_id_out  = target_id_new.copy()
     death_snap_out = merger_snap_new.copy()
-
-    # Identify fall-through orphans via the NEW classification masks.
-    # Orphans not in fall-through (sunk or lost) keep their NEW-scheme target/snap.
     fall_mask_full = cls['desc_mask'] | cls['nest_mask']
 
-    if merger_delay_mode == "no_merge":
+    if mode_family == "no_merge":
         # Drop all fall-through orphans -- treat as disrupted.
         target_id_out[fall_mask_full] = -1
         print("  no_merge: dropped fall-through orphans (merger_track_ids = -1).")
@@ -225,76 +246,175 @@ def get_merger_trees(paths, max_snap, *, merger_delay_mode="instant_new",
             'snapshot_indexes_of_death': death_snap_out,
         }
 
-    # simha_cole_default | simha_cole_calibrated
-    if df_delays_cache_dir is None:
-        try:
-            from baqaro.df_delays._common import get_df_delays_output_dir
-        except ImportError as exc:  # pragma: no cover - depends on deployment
-            raise ImportError(
-                f"merger_delay_mode={merger_delay_mode!r} is experimental and "
-                "needs a precomputed delay cache that this distribution does "
-                "not build. Either pass an explicit `df_delays_cache_dir=` "
-                "pointing at a prebuilt predicted_delays_max_snap_*.npz, or use "
-                "one of the self-contained modes: 'instant_new' (default), "
-                "'instant_old', 'no_merge'."
-            ) from exc
-        # Resolve the delay-cache dir for THIS run's (source, sim, max_snap).
-        # When the caller passes source/sim (the saver's __main__ does, from
-        # BAQARO_SOURCE_DIR / sim_config.simulation_name) they authoritatively
-        # select the cache; otherwise get_df_delays_output_dir falls back to its
-        # env-driven defaults. Passing them matters: without it a hardcoded
-        # default can silently load a DIFFERENT simulation's predicted delays,
-        # i.e. track IDs from another catalogue used as indices here.
-        _dd_kw = {}
-        if source is not None:
-            _dd_kw["source"] = source
-        if sim is not None:
-            _dd_kw["sim"] = sim
-        df_delays_cache_dir = get_df_delays_output_dir(max_snap=max_snap, **_dd_kw)
-    pred_path = os.path.join(df_delays_cache_dir,
-                              f"predicted_delays_max_snap_{max_snap}.npz")
-    if not os.path.exists(pred_path):
-        raise FileNotFoundError(
-            f"merger_delay_mode={merger_delay_mode!r} requires the Phase 5 "
-            f"cache at {pred_path!r} (not built by this distribution)."
-        )
-    print(f"  loading {pred_path}")
-    pred = np.load(pred_path)
-    pred_track_id = pred['track_id'].astype(np.int64)
-    pred_channel  = pred['channel']
-    snap_merger_pred = pred[f"snap_merger__{merger_delay_mode}"]
-
-    # Restrict pred to fall-through (channel 2 or 3).
-    fall_pred = np.isin(pred_channel, (2, 3))
-    pred_tids_fall = pred_track_id[fall_pred]
-    pred_snap_fall = snap_merger_pred[fall_pred]
-    # snap_merger == -1 means "out of horizon" -- mark as disrupted.
-    out_of_horizon = (pred_snap_fall == -1)
-    in_horizon     = ~out_of_horizon
-    target_id_out[pred_tids_fall[out_of_horizon]] = -1
-    death_snap_out[pred_tids_fall[in_horizon]]    = pred_snap_fall[in_horizon].astype(
-        death_snap_out.dtype, copy=False
-    )
-
-    n_horizon_drop = int(out_of_horizon.sum())
-    n_fall_total   = int(fall_pred.sum())
-    print(f"  fall-through orphans     : {n_fall_total:,d}")
-    print(f"  dropped (out of horizon) : {n_horizon_drop:,d} "
-          f"({n_horizon_drop/max(1,n_fall_total):.2%})")
-
-    return {
-        'track_ids': track_ids,
-        'merger_track_ids': target_id_out.astype(track_ids.dtype, copy=False),
-        'snapshot_indexes_of_birth': snapshot_indexes_of_birth,
-        'snapshot_indexes_of_death': death_snap_out,
-    }
 
 
 
+
+
+def nested_sum_snapshot(mbound, parent, depth, *, check=True):
+    """Inclusive mass of every subhalo of ONE snapshot: its own ``mbound`` plus the
+    ``mbound`` of everything nested below it (satellites, satellites of satellites,
+    ...), following ``parent`` (``Subhalos/NestedParentTrackId``) to any depth.
+
+    A port of the nested-sum inclusive mass (``hbt_catalog.nested_sum``) to the
+    OrderedSubSnap layout the saver relies on, where row index == TrackId, so a
+    parent id IS its row (no ``searchsorted``). The stored ``depth``
+    (``Subhalos/Depth``) is trusted instead of re-derived, but one step of the
+    recursion is asserted (``depth[child] == depth[parent] + 1``); a parent that
+    has already died in the same snapshot (rare HBT bookkeeping) is counted and the
+    child's mass flows through it to the live ancestor. Masses are added to their parent from the deepest level upward, so
+    each object is complete before it is added to its own parent; ``bincount`` is
+    used (not ``m[parent[sel]] += ...``) because duplicate parents must all
+    accumulate.
+
+    ``mbound``: float array (n,); ``parent``: int array (n,), -1 at depth 0;
+    ``depth``: int array (n,). Returns float64 (n,). Transient memory ~ 4 n × 8 B.
+    """
+    n = len(mbound)
+    m = np.asarray(mbound, dtype=np.float64).copy()
+    parent = np.asarray(parent)
+    depth = np.asarray(depth)
+    child = parent >= 0
+    if not child.any():
+        return m
+    if check:
+        pidx = parent[child]
+        if pidx.max() >= n:
+            raise RuntimeError("NestedParentTrackId beyond the table: row != TrackId?")
+        bad_depth = int(np.count_nonzero(depth[child] != depth[pidx] + 1))
+        if bad_depth:
+            raise RuntimeError(f"{bad_depth} subhalos whose stored Depth is not parent Depth + 1")
+        # A child may still point at a parent that died in this very snapshot (HBT
+        # bookkeeping; snapshot 24 of L2800N10080 has one: a 32-particle subhalo
+        # under a Nbound = 0 parent that is itself nested in a live halo). Harmless:
+        # the bottom-up pass carries the child's mass through the dead parent to the
+        # live ancestor, and the dead parent's own history keeps its last peak
+        # (running max) or its last positive value (forward fill). Counted, not fatal.
+        dead_parent = int(np.count_nonzero(np.asarray(mbound)[pidx] <= 0))
+        if dead_parent:
+            print(f"    nested_sum: {dead_parent} nested subhalos whose parent has Mbound <= 0 "
+                  "(mass carried through to the live ancestor)", flush=True)
+        del pidx
+    # Bottom-up accumulation. The children are sorted by depth ONCE (one O(n log n) pass
+    # instead of one O(n) boolean scan per level), and a level is added to its parents with
+    # ``bincount(minlength=n)`` only when it is large; a small level (everything below
+    # depth 2 is < 5 % of the children) accumulates on its unique parents only, so the
+    # deep levels no longer cost a full pass over n each. Bit-identical to the plain
+    # per-level bincount (gate: tests/test_halo_mass_def.py); 1.7x faster at 1.5e9 rows.
+    cidx = np.flatnonzero(child)
+    cidx = cidx[np.argsort(depth[cidx], kind="stable")]
+    dsorted = depth[cidx]
+    dmax = int(dsorted[-1])
+    bounds = np.searchsorted(dsorted, np.arange(1, dmax + 2))
+    for d in range(dmax, 0, -1):
+        sel = cidx[bounds[d - 1]:bounds[d]]
+        if sel.size == 0:
+            continue
+        p = parent[sel]
+        if sel.size > n // 16:
+            m += np.bincount(p, weights=m[sel], minlength=n)
+        else:
+            u, inv = np.unique(p, return_inverse=True)
+            m[u] += np.bincount(inv, weights=m[sel])
+    return m
+
+
+def so_inclusive_snapshot(m200, r200, pos, parent, mbound, boxsize, max_depth=64):
+    """Spherical-overdensity inclusive mass of every subhalo of ONE snapshot: its own
+    ``m200`` (``BoundM200Crit``: its bound particles inside its 200 rho_crit radius ``r200``)
+    plus the ``mbound`` of every subhalo nested below it, at any depth, whose centre lies
+    inside that radius. This is what SOAP's M200c measures, minus the unbound particles in
+    the sphere; unlike the FoF-bound nested sum it ignores bridged / infalling neighbours
+    outside R200c (2026-11-06).
+
+    Each nested object walks up its ``parent`` (``NestedParentTrackId``) chain; at every
+    ancestor it is added when its periodic distance to the ancestor's centre is below the
+    ancestor's ``r200`` (a dead ancestor has r200 = 0 and gets nothing; the walk continues
+    to the live ones). Masses are exclusive, so nothing is counted twice. ``pos`` is
+    (n, 3) in the same comoving length unit as ``r200`` and ``boxsize``. Row index ==
+    TrackId. Returns float64 (n,).
+    """
+    n = len(m200)
+    m = np.asarray(m200, dtype=np.float64).copy()
+    parent = np.asarray(parent)
+    pos = np.asarray(pos)
+    child = np.flatnonzero(parent >= 0)
+    if child.size == 0:
+        return m
+    cur = parent[child].copy()
+    mc = np.asarray(mbound, dtype=np.float64)[child]
+    pc = pos[child]
+    r200 = np.asarray(r200)
+    for _ in range(max_depth):
+        idx = np.flatnonzero(cur >= 0)
+        if idx.size == 0:
+            break
+        anc = cur[idx]
+        if anc.max() >= n:
+            raise RuntimeError("NestedParentTrackId beyond the table: row != TrackId?")
+        d = pc[idx] - pos[anc]
+        d -= boxsize * np.round(d / boxsize)
+        inside = (d * d).sum(axis=1) < r200[anc].astype(np.float64) ** 2
+        if inside.any():
+            a = anc[inside]
+            if a.size > n // 16:
+                m += np.bincount(a, weights=mc[idx][inside], minlength=n)
+            else:
+                u, inv = np.unique(a, return_inverse=True)
+                m[u] += np.bincount(inv, weights=mc[idx][inside])
+        cur[idx] = parent[anc]
+    else:
+        raise RuntimeError("NestedParentTrackId chain does not terminate (cycle or depth > max_depth)")
+    return m
+
+
+def _check_trackid_rows(file, n_rows):
+    """row == TrackId is what the nesting lookups rely on: endpoints + 64 sorted random probes
+    (a strided read of the whole dataset costs ~40 s per 1.5e9 rows; this is ~1 s)."""
+    probes = np.unique(np.concatenate([[0, n_rows - 1],
+                                       np.random.default_rng(n_rows).integers(0, n_rows, 64)]))
+    tid = file["Subhalos/TrackId"][probes]
+    if not np.array_equal(tid, probes.astype(tid.dtype)):
+        raise RuntimeError("OrderedSubSnap rows are not TrackId-ordered")
+
+
+def _read_halo_mass_row(file, mdef):
+    """The per-snapshot mass of one HBT file under definition ``mdef``
+    (``sim_config.HaloMassDef``), in the saver's internal units, or None when the
+    file has no ``Subhalos`` group (z >~ 15). Nested keys read Depth and
+    NestedParentTrackId as well and return the nested sum."""
+    key = "Subhalos/" + mdef.field
+    if key not in file:
+        return None
+    if not (mdef.so_incl or mdef.nested):
+        m = file[key][:]                       # LastMaxMass / plain fields: unchanged read
+        return (np.asarray(m, dtype=np.float64) * halo_mass_units_hbt).astype(np.float32)
+    # Inclusive keys (2026-11-10): gzip inflated on BAQARO_SAVER_READ_THREADS threads and the
+    # SO walk in numba -- both bit-identical to the reference path (so_inclusive_snapshot,
+    # dset[:]); gates tests/test_halo_mass_kernels.py + scripts/halo_mass_def/validate_kernels.py
+    from baqaro.core_functions.halo_mass_kernels import (
+        read_dataset_parallel as _rd, so_inclusive_numba)
+    S = file["Subhalos"]
+    m = _rd(S[mdef.field])
+    _check_trackid_rows(file, len(m))
+    parent = _rd(S["NestedParentTrackId"])
+    if mdef.so_incl:
+        from baqaro.utils.sim_config import boxsize
+        r200 = _rd(S["BoundR200CritComoving"])
+        pos = _rd(S["ComovingMostBoundPosition"], out_dtype=np.float32)   # 2800/2^24 Mpc is plenty
+        mb = m if mdef.field == "Mbound" else _rd(S["Mbound"])
+        m = so_inclusive_numba(m, r200, pos, parent, mb, float(boxsize))
+        del parent, r200, pos, mb
+    else:
+        depth = _rd(S["Depth"])
+        m = nested_sum_snapshot(m, parent, depth)
+        del parent, depth
+    return (np.asarray(m, dtype=np.float64) * halo_mass_units_hbt).astype(np.float32)
 
 
 def get_halo_mass_histories(path, snapshots, min_snap=0, max_snap=None,
-                              merger_delay_mode="instant_old", source=None, sim=None):
+                              merger_delay_mode="instant_old", source=None, sim=None,
+                              halo_mass_def="lastmax"):
     """
     Load per-snapshot halo masses and accompanying merger tree metadata.
 
@@ -323,8 +443,15 @@ def get_halo_mass_histories(path, snapshots, min_snap=0, max_snap=None,
         "instant_new"; the only live caller (this module's `__main__`) always
         passes the mode explicitly.
     - source, sim: str | None
-        Forwarded to `get_merger_trees` so the `simha_cole_*` delay cache is
-        resolved for the correct (source, sim). None → env-driven defaults.
+        Forwarded to `get_merger_trees`. None → env-driven defaults.
+    - halo_mass_def: str, default "lastmax"
+        Key of `sim_config.HALO_MASS_DEFS` (2026-11-06). "lastmax" reads
+        `Subhalos/LastMaxMass` as always. Any other key reads its field (nested
+        keys: the `nested_sum_snapshot` of Mbound) and then, row by row in the
+        same streaming loop, either takes the running maximum over snapshots
+        (`*_peak` keys) or forward-fills zeros with the previous row (raw keys),
+        so a dead or temporarily unresolved track keeps its last mass exactly as
+        LastMaxMass does.
 
     Returns
     - halo_masses_all: np.ndarray
@@ -340,8 +467,7 @@ def get_halo_mass_histories(path, snapshots, min_snap=0, max_snap=None,
     if max_snap is None:
         max_snap = max(snapshots)
 
-    # Loading basic quantities from the last snapshot. source/sim are forwarded
-    # so the simha_cole_* delay cache resolves for THIS run's simulation.
+    # Loading basic quantities from the last snapshot.
     merger_trees = get_merger_trees(path, max_snap=max_snap,
                                      merger_delay_mode=merger_delay_mode,
                                      source=source, sim=sim)
@@ -351,26 +477,52 @@ def get_halo_mass_histories(path, snapshots, min_snap=0, max_snap=None,
     halo_masses_all = np.zeros((len(snapshots), total_number_of_objects), dtype=np.float32)
 
     # Halo mass history
-    # NOTE: We deliberately use ``LastMaxMass`` (the peak Mbound up to and
-    # including this snapshot) rather than the instantaneous ``Mbound`` or
+    # NOTE: The default is ``LastMaxMass`` (the peak Mbound up to and including
+    # this snapshot) rather than the instantaneous ``Mbound`` or
     # ``BoundM200Crit``. Consequences:
     #   - Mass is monotonic non-decreasing along a track ⇒ tidal stripping of
     #     satellites is invisible to the pipeline.
     #   - Accretion rates dM/dt are non-negative by construction.
     #   - LastMaxMass is effectively M_peak, the standard quantity used in
     #     subhalo abundance matching / BH-halo connection studies.
+    # The other definitions (BAQARO_HALO_MASS_DEF, 2026-11-06) restore the one
+    # property the pipeline cannot do without -- a track that was ever resolved
+    # keeps a positive mass (dead tracks have Mbound = 0 in the catalogue) -- by
+    # a running max (`*_peak`) or a forward fill (raw keys) applied row by row
+    # right here, so no second pass over the (n_snapshots, n_halos) array.
+    from baqaro.utils.sim_config import HALO_MASS_DEFS, canonical_halo_mass_def
+    halo_mass_def = canonical_halo_mass_def(halo_mass_def)
+    mdef = HALO_MASS_DEFS[halo_mass_def]
+    if halo_mass_def != "lastmax":
+        print(f"  halo-mass definition {halo_mass_def!r}: field {mdef.field}"
+              + (", nested sum over NestedParentTrackId" if mdef.nested else "")
+              + (", + nested subhalos within BoundR200Crit (SO-like inclusive)" if mdef.so_incl else "")
+              + (", running max over snapshots" if mdef.peak else ", forward-filled after death"))
     for snap_idx, snap in enumerate(snapshots[min_snap:max_snap+1]):
+        row = snap_idx + min_snap
+        t_snap = time.time()
         # Optimize cache for sequential reads of large arrays
         with h5py.File(path.format(snap_nr=snap), rdcc_nbytes=128*1024*1024, rdcc_nslots=10007) as file:
             # High-z snapshots (z>~15) can have an empty Subhalos group when no
             # halos have collapsed yet — relevant for L2800N10080 where snap 0
             # sits at z~30. Leave the row at zeros (already initialized).
-            if "Subhalos/LastMaxMass" not in file:
-                continue
-            last_max_masses = file['Subhalos/LastMaxMass'][:] * halo_mass_units_hbt
-            # Slice up to len(last_max_masses) because new halos spawn in later snapshots:
-            # earlier snapshots have fewer halos than the final total_number_of_objects.
-            halo_masses_all[snap_idx + min_snap, :len(last_max_masses)] = last_max_masses
+            masses = _read_halo_mass_row(file, mdef)
+        if masses is None:
+            continue
+        # Slice up to len(masses) because new halos spawn in later snapshots:
+        # earlier snapshots have fewer halos than the final total_number_of_objects.
+        n_here = len(masses)
+        halo_masses_all[row, :n_here] = masses
+        del masses
+        if halo_mass_def != "lastmax" and row > 0:
+            cur = halo_masses_all[row, :n_here]
+            prev = halo_masses_all[row - 1, :n_here]
+            if mdef.peak:
+                np.maximum(cur, prev, out=cur)
+            else:
+                np.copyto(cur, prev, where=(cur <= 0))
+        if mdef.nested or mdef.so_incl:
+            print(f"    snapshot {snap}: {n_here} rows, inclusive mass done in {time.time() - t_snap:.0f} s", flush=True)
 
     return halo_masses_all, merger_trees
 
@@ -653,7 +805,7 @@ def calculate_dynamical_time_windows(delta_times_snapshots, redshifts,
     # Factor ~0.1 for Delta=200
     dynamical_factor = np.sqrt(2.0 / Delta_vir)
     
-    # Apply the user's scaling fraction
+    # Apply the requested scaling fraction
     target_dt_gyr = t_Hubble_gyr * dynamical_factor * tdyn_fraction
     
     # 3. Sliding Window Logic
@@ -679,7 +831,74 @@ def calculate_dynamical_time_windows(delta_times_snapshots, redshifts,
 # SECTION 4: ACCRETION RATE COMPUTATION
 # =============================================================================
 
-def get_accretion_rates(halo_masses_all, source_indices, effective_dts, pathfile):
+def find_jump_tracks(halo_masses_all, threshold, chunk=250_000_000):
+    """Tracks whose LastMaxMass grows by >= ``threshold`` between two consecutive snapshots,
+    with the cumulative mass they acquired in those steps.
+
+    These are catalogue identity failures (a merger remnant handed to the lighter track, a
+    lost-and-regained identity; 1,698 of 3.24e9 tracks at X = 10 in L2800N10080), not halo
+    growth, and the rate functions below book that mass as ACQUIRED rather than accreted
+    when given the result (``jump_correction``). Left in, such a jump reads as a specific
+    accretion rate of tens per Gyr and the black-hole model runs away on it.
+
+    Returns ``(ids, C)``: sorted global column indices and a float64 ``(n_snapshots, n_ids)``
+    array with ``C[i, k]`` = mass acquired by track ``ids[k]`` in jump steps ``j <= i`` (code
+    units). The ratio is evaluated in float32 like ``scripts/halo_jump_flag_full_pass.py``.
+    """
+    n_snapshots, n_halos = halo_masses_all.shape
+    thr = np.float32(threshold)
+    found = {}
+    for lo in range(0, n_halos, chunk):
+        hi = min(lo + chunk, n_halos)
+        prev = np.asarray(halo_masses_all[0, lo:hi], dtype=np.float32)
+        for i in range(1, n_snapshots):
+            cur = np.asarray(halo_masses_all[i, lo:hi], dtype=np.float32)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                r = cur / np.where(prev > 0, prev, np.float32(1.0))
+            hit = np.flatnonzero((prev > 0) & (r >= thr))
+            for k in hit:
+                found.setdefault(int(lo + k), []).append((i, float(cur[k]) - float(prev[k])))
+            prev = cur
+    ids = np.array(sorted(found), dtype=np.int64)
+    C = np.zeros((n_snapshots, ids.size), dtype=np.float64)
+    for k, t in enumerate(ids):
+        for i, ex in found[int(t)]:
+            C[i:, k] += ex
+    return ids, C
+
+
+def _apply_jump_correction(row_out, kind, M_curr, M_prev, dt, i, src_idx, jump_correction, f_cold=None):
+    """Overwrite ``row_out`` at the jump tracks with the rate computed against the window's
+    reference mass ``M_prev + (C[i] - C[src])`` (the mass without the acquired jumps).
+
+    ``kind`` is "rate" (dM/dt), "specific" or "cold" (specific times ``f_cold``, which keeps
+    the catalogue's current mass). Windows without a jump inside have ``C[i] == C[src]`` and
+    reproduce the plain formula bit for bit, so only windows straddling a jump change.
+    """
+    ids, C = jump_correction
+    if ids.size == 0:
+        return
+    dC = C[i] - C[src_idx]
+    hit = dC > 0
+    if not hit.any():
+        return
+    cols = ids[hit]
+    Mc = np.asarray(M_curr[cols], dtype=np.float32)
+    Mp = (np.asarray(M_prev[cols], dtype=np.float64) + dC[hit]).astype(np.float32)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if kind == "rate":
+            val = (Mc - Mp) / dt
+            np.nan_to_num(val, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        else:
+            valid = Mp > 0
+            val = np.zeros_like(Mc); diff = Mc - Mp
+            np.divide(diff, dt, out=val, where=valid); np.divide(val, Mp, out=val, where=valid); val[~valid] = 0.0
+            if kind == "cold":
+                val *= np.asarray(f_cold[cols], dtype=np.float32)
+    row_out[cols] = val
+
+
+def get_accretion_rates(halo_masses_all, source_indices, effective_dts, pathfile, jump_correction=None):
     """
     Compute absolute accretion rates dM/dt and persist to a (n_snapshots, n_halos) C-ordered memmap.
 
@@ -717,9 +936,12 @@ def get_accretion_rates(halo_masses_all, source_indices, effective_dts, pathfile
             rates_disk[i] = 0.0
         else:
             with np.errstate(divide='ignore', invalid='ignore'):
-                rate = (np.asarray(halo_masses_all[i], dtype=np.float32)
-                        - np.asarray(halo_masses_all[src_idx], dtype=np.float32)) / dt
+                M_curr = np.asarray(halo_masses_all[i], dtype=np.float32)
+                M_prev = np.asarray(halo_masses_all[src_idx], dtype=np.float32)
+                rate = (M_curr - M_prev) / dt
                 np.nan_to_num(rate, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            if jump_correction is not None:
+                _apply_jump_correction(rate, "rate", M_curr, M_prev, dt, i, src_idx, jump_correction)
             rates_disk[i] = rate
 
     rates_disk.flush()
@@ -733,7 +955,7 @@ def get_accretion_rates(halo_masses_all, source_indices, effective_dts, pathfile
 
 
 def get_specific_accretion_rates(halo_masses_all, source_indices, effective_dts,
-                                 pathfile, clipping=False):
+                                 pathfile, clipping=False, jump_correction=None):
     """
     Compute specific accretion rates (sSAR) and persist to a (n_snapshots, n_halos) C-ordered memmap.
 
@@ -784,6 +1006,9 @@ def get_specific_accretion_rates(halo_masses_all, source_indices, effective_dts,
                 np.divide(diff, dt, out=ssar, where=valid)
                 np.divide(ssar, M_prev, out=ssar, where=valid)
                 ssar[~valid] = 0.0
+
+            if jump_correction is not None:
+                _apply_jump_correction(ssar, "specific", M_curr, M_prev, dt, i, src_idx, jump_correction)
 
             if clipping:
                 np.clip(ssar, 1e-3, 1e3, out=ssar)
@@ -901,7 +1126,7 @@ def get_cold_accretion_fraction(M200, z, mass_units=1.0):
 
 def get_specific_cold_accretion_rates(halo_masses_all, source_indices, effective_dts,
                                       redshifts, mass_units,
-                                      pathfile, clipping=False):
+                                      pathfile, clipping=False, jump_correction=None):
     """
     Compute redshift-dependent specific cold accretion rates (sSAR_cold) and write to disk.
 
@@ -961,6 +1186,9 @@ def get_specific_cold_accretion_rates(halo_masses_all, source_indices, effective
             # Apply cold accretion fraction
             f_cold = get_cold_accretion_fraction(M_curr, redshifts[i], mass_units)
             ssar *= f_cold
+
+            if jump_correction is not None:
+                _apply_jump_correction(ssar, "cold", M_curr, M_prev, dt, i, src_idx, jump_correction, f_cold=f_cold)
 
             if clipping:
                 np.clip(ssar, 1e-3, 1e3, out=ssar)
@@ -1172,7 +1400,16 @@ if __name__ == "__main__":
     from baqaro.utils.sim_config import (
         boxsize, N_particles_per_side, simulation_name, tdyn_fraction_default,
         max_snap, fold_subhalo_mass, merger_delay_mode,
+        halo_mass_def, HALO_MASS_DEFS, halo_histories_name, check_fold_for_halo_mass_def,
     )
+    #   halo_mass_def      BAQARO_HALO_MASS_DEF (default "lastmax" = no token; nested
+    #                      keys require BAQARO_FOLD_SUBHALO_MASS=0, enforced here)
+    check_fold_for_halo_mass_def(fold_subhalo_mass, halo_mass_def)
+    #   BAQARO_SAVER_SKIP_PLAIN_RATES=1 skips the two plain-rate arrays
+    #   (accretion_rates_*, specific_accretion_rates_*), which no driver reads
+    #   (only plotting_paper/build_halo_rate_cache and plotting_analysis/plotting_halo_rate):
+    #   -1.2 TB and ~40 min per max_snap=71 family of an experimental definition.
+    skip_plain_rates = os.environ.get("BAQARO_SAVER_SKIP_PLAIN_RATES", "0").strip() == "1"
 
     # set the paths of input/output data
     path_sim = get_input_path_HBT_data(source=DEFAULT_SOURCE_DIR)
@@ -1186,15 +1423,19 @@ if __name__ == "__main__":
 
     # --- FILE I/O SETUP ---
 
-    name_file_base = "{}_maxsnap{}_nboundthresh{}_halofilter_{}_tdynfraction_{}".format(
-        simulation_name, max_snap, nbound_threshold, halo_filtering_mode, tdyn_fraction_default
-    )
-    if fold_subhalo_mass:
-        name_file_base += "_foldmass"
-    if merger_delay_mode != "instant_old":
-        name_file_base += "_{}".format(merger_delay_mode)
+    # The ONE builder of the halo-product name (sim_config.halo_histories_name, 2026-11-06):
+    # [...][_foldmass][_{merger_delay_mode}][_mdef_{halo_mass_def}][_{notes}]
+    name_file_base = halo_histories_name(
+        max_snap, nbound_threshold, halo_filtering_mode, tdyn_fraction_default,
+        simulation_name_=simulation_name, fold_subhalo_mass_=fold_subhalo_mass,
+        merger_delay_mode_=merger_delay_mode, halo_mass_def_=halo_mass_def)
     if notes_file is not None:
         name_file_base += "_{}".format(notes_file)
+    print(f"halo products: {name_file_base}  (halo_mass_def={halo_mass_def!r}: "
+          f"Subhalos/{HALO_MASS_DEFS[halo_mass_def].field}"
+          f"{', nested' if HALO_MASS_DEFS[halo_mass_def].nested else ''}"
+          f"{', SO-inclusive' if HALO_MASS_DEFS[halo_mass_def].so_incl else ''}"
+          f"{', peak' if HALO_MASS_DEFS[halo_mass_def].peak else ''}; fold={fold_subhalo_mass})")
 
     name_file_accretion = "accretion_rates_{}".format(name_file_base)
     name_file_specific_accretion = "specific_accretion_rates_{}".format(name_file_base)
@@ -1234,6 +1475,7 @@ if __name__ == "__main__":
         path_in, snapshots, min_snap, max_snap,
         merger_delay_mode=merger_delay_mode,
         source=DEFAULT_SOURCE_DIR, sim=simulation_name,
+        halo_mass_def=halo_mass_def,
     )
     
     total_number_of_objects = merger_trees['track_ids'].shape[0]
@@ -1282,25 +1524,52 @@ if __name__ == "__main__":
         tdyn_fraction=tdyn_fraction_default
     )
 
+    # A2. The jump rule (BAQARO_RATE_RATIO_MAX, default off): the mass a track gains in a
+    # step where LastMaxMass grows by >= X is booked as ACQUIRED (catalogue identity failure),
+    # not accreted. Off, the arrays are the historical ones; on, only the windows that
+    # straddle such a step change (see find_jump_tracks).
+    _rate_ratio_max = float(os.environ.get("BAQARO_RATE_RATIO_MAX", "0") or 0)
+    jump_correction = None
+    if _rate_ratio_max > 1.0:
+        print(f"  Finding jump tracks (LastMaxMass ratio >= {_rate_ratio_max:g} in one step) ...")
+        _jump_ids, _jump_C = find_jump_tracks(halo_masses_mmap, _rate_ratio_max)
+        jump_correction = (_jump_ids, _jump_C)
+        print(f"  {_jump_ids.size} jump tracks; their acquired mass is excluded from the rates")
+        np.savez(os.path.join(path_out, "halo_histories", f"jump_tracks_X{_rate_ratio_max:g}_{name_file_base}.npz"),
+                 track_id=_jump_ids, acquired_mass_cumulative=_jump_C.astype(np.float32))
+        with open(os.path.join(path_out, "halo_histories", f"jump_rate_patch_X{_rate_ratio_max:g}_{name_file_base}.json"), "w") as _fh:
+            json.dump({"threshold": _rate_ratio_max,
+                       "rule": "mass gained in a step with ratio >= X is acquired, not accreted: window reference mass M[src] + jump excess; f_cold on the catalogue mass",
+                       "n_flagged_tracks": int(_jump_ids.size), "applied_by": "halo_mass_histories_saver (BAQARO_RATE_RATIO_MAX)",
+                       "halo_mass_def": halo_mass_def, "halo_mass_field": HALO_MASS_DEFS[halo_mass_def].field,
+                       "fold_subhalo_mass": bool(fold_subhalo_mass),
+                       "applied_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, _fh, indent=1)
+
     # B. Calculate Rates (snapshot-by-snapshot, disk-backed)
-    print(f"  Computing rates and saving to disk...")
+    if skip_plain_rates:
+        print("  BAQARO_SAVER_SKIP_PLAIN_RATES=1: accretion_rates_* and specific_accretion_rates_* NOT built")
+        rates_mmap = None
+    else:
+        print(f"  Computing rates and saving to disk...")
 
-    rates_mmap = get_accretion_rates(
-        halo_masses_all=halo_masses_mmap,
-        source_indices=src_indices,
-        effective_dts=effective_dts,
-        pathfile=path_file_accretion,
-    )
+        rates_mmap = get_accretion_rates(
+            halo_masses_all=halo_masses_mmap,
+            source_indices=src_indices,
+            effective_dts=effective_dts,
+            pathfile=path_file_accretion,
+            jump_correction=jump_correction,
+        )
 
-    print(f"  Computing specific rates and saving to disk...")
+        print(f"  Computing specific rates and saving to disk...")
 
-    specific_rates_mmap = get_specific_accretion_rates(
-        halo_masses_all=halo_masses_mmap,
-        source_indices=src_indices,
-        effective_dts=effective_dts,
-        pathfile=path_file_specific_accretion,
-        clipping=False,
-    )
+        specific_rates_mmap = get_specific_accretion_rates(
+            halo_masses_all=halo_masses_mmap,
+            source_indices=src_indices,
+            effective_dts=effective_dts,
+            pathfile=path_file_specific_accretion,
+            clipping=False,
+            jump_correction=jump_correction,
+        )
 
     print(f"  Computing specific cold rates and saving to disk...")
 
@@ -1312,6 +1581,7 @@ if __name__ == "__main__":
         mass_units=mass_units,
         pathfile=path_file_specific_cold_accretion,
         clipping=False,
+        jump_correction=jump_correction,
     )
 
     print(f"Rate Calculation time: {time.time() - time_rates:.2f} s")
@@ -1320,5 +1590,5 @@ if __name__ == "__main__":
     # --- OPTIONAL: QUICK VERIFICATION ---
     # Check a middle snapshot to ensure we don't have all zeros/epsilons
     check_snap = max_snap // 2
-    sample_data = rates_mmap[check_snap, :10]
+    sample_data = (rates_mmap if rates_mmap is not None else specific_cold_rates_mmap)[check_snap, :10]
     print(f"\n[Verification] Sample rates at snap {check_snap}: {sample_data}")

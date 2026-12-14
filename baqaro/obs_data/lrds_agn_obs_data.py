@@ -5,8 +5,8 @@ QLF is built from, kept separate because their selection, bolometric
 corrections and obscuration corrections are much less settled -- these are
 comparison data, not likelihood inputs.
 
-Sources: Greene+24, Harikane+23, Kokorev+24, Maiolino+23, Matthee+24,
-Bulichi+26. Points are exposed both as raw number densities and, where a
+Sources: Greene+24, Greene+26, Umeda+26, Harikane+23, Kokorev+24,
+Maiolino+23, Matthee+24, Bulichi+26. Points are exposed both as raw number densities and, where a
 luminosity axis exists, wrapped in :class:`~.qlf_obs_data.Qlf_data` so the
 same plotting helpers work on them.
 """
@@ -32,6 +32,45 @@ err_numdens_greene24_z7 = np.asarray([0.5e-5, 0.5e-5])
 redshifts_greene24 = [5.5, 7.5]
 err_redshifts_greene24 = [1.0, 1.0]
 integrated_numdens_greene24 = [6.2e-5, 3.9e-5]
+
+
+
+# Greene+26 (ApJ 996, 129; arXiv:2509.05434) -- REVISED LRD bolometric LF
+# ("new L_bol", purple circles in their LF figure; Abell 2744 / UNCOVER + ALT),
+# with L_bol from L5100 and their empirical LRD bolometric correction
+# L_bol/L5100 ~ 5 -- about 10x below the standard-AGN values used by Greene+24.
+# Not tabulated in the paper: extracted from the VECTOR figure files
+# (FIGS/lf4z6LBOLnewv2.pdf, lf6z9LBOLnewv2.pdf of the arXiv source) to <0.001 dex.
+# Errors are symmetric in linear Phi; dex below. Bins consistent with zero at
+# 1 sigma (Phi - sigma <= 0) have err_lo = inf. The 6<z<9 L_bol=1e46 bin is a
+# 1-sigma upper limit (Phi < 5.46e-7) and is not included.
+log_Lbols_greene26_z5 = np.asarray([43.0, 44.0, 45.0])          # 4 < z < 6
+log_phi_greene26_z5 = np.asarray([-4.974, -4.129, -4.497])
+err_lo_greene26_z5 = np.asarray([np.inf, 0.224, 0.392])
+err_hi_greene26_z5 = np.asarray([0.303, 0.147, 0.203])
+
+log_Lbols_greene26_z7 = np.asarray([43.0, 44.0])                # 6 < z < 9
+log_phi_greene26_z7 = np.asarray([-5.028, -4.250])
+err_lo_greene26_z7 = np.asarray([np.inf, 0.250])
+err_hi_greene26_z7 = np.asarray([0.321, 0.158])
+
+
+# Umeda+26 (ApJ 999, 183; arXiv:2512.04208) -- LRD bolometric LF under the
+# black-hole-envelope (BHE) model: L_bol = the envelope blackbody integrated down
+# to the Balmer break (median L_bol/lambda L5100 = 4.41), for COSMOS-Web LRDs with
+# MIRI coverage, completeness anchored to Akins+25; cMpc, Planck cosmology.
+# Not tabulated: digitised from the RASTER figures (lfz6.png, lfz8.png of the
+# arXiv source) on tick-mark-calibrated axes; digitisation error ~0.01 dex.
+# Bin centres sit on a 0.5-dex grid (measured to 0.003 dex). err_lo = inf as above.
+log_Lbols_umeda26_z6 = np.asarray([43.0, 43.5, 44.0, 44.5, 45.0, 45.5])   # 5 < z < 7
+log_phi_umeda26_z6 = np.asarray([-4.895, -3.907, -4.212, -4.578, -4.864, -5.391])
+err_lo_umeda26_z6 = np.asarray([np.inf, 0.119, 0.052, 0.098, 0.250, np.inf])
+err_hi_umeda26_z6 = np.asarray([0.305, 0.101, 0.054, 0.083, 0.164, 0.303])
+
+log_Lbols_umeda26_z8 = np.asarray([44.0, 44.5, 45.0])                     # 7 < z < 9
+log_phi_umeda26_z8 = np.asarray([-4.336, -4.839, -5.373])
+err_lo_umeda26_z8 = np.asarray([0.210, 0.229, np.inf])
+err_hi_umeda26_z8 = np.asarray([0.139, 0.153, 0.305])
 
 
 
@@ -158,6 +197,32 @@ qlf_greene24_z7 = _make_qlf_data_sym(
     r"Greene+24 $z\approx7.5$"
 )
 
+# --- Greene+26 / Umeda+26 (revised LRD L_bol; errors already in dex) ---
+# A lower bar reaching Phi <= 0 (err_lo = inf) is drawn as a 1.5-dex bar that
+# runs off the bottom of the panels, i.e. "consistent with zero".
+_ERR_LO_CAP = 1.5
+
+
+def _make_qlf_data_dex(log_Lbol, log_phi, err_lo, err_hi, label):
+    """Build Qlf_data from log10(phi) with asymmetric errors already in dex."""
+    err_lo = np.where(np.isfinite(err_lo), err_lo, _ERR_LO_CAP)
+    return Qlf_data(np.asarray(log_Lbol), np.asarray(log_phi),
+                    [np.asarray(err_lo), np.asarray(err_hi)], label)
+
+
+qlf_greene26_z5 = _make_qlf_data_dex(
+    log_Lbols_greene26_z5, log_phi_greene26_z5, err_lo_greene26_z5, err_hi_greene26_z5,
+    r"Greene+26 $4<z<6$")
+qlf_greene26_z7 = _make_qlf_data_dex(
+    log_Lbols_greene26_z7, log_phi_greene26_z7, err_lo_greene26_z7, err_hi_greene26_z7,
+    r"Greene+26 $6<z<9$")
+qlf_umeda26_z6 = _make_qlf_data_dex(
+    log_Lbols_umeda26_z6, log_phi_umeda26_z6, err_lo_umeda26_z6, err_hi_umeda26_z6,
+    r"Umeda+26 $5<z<7$")
+qlf_umeda26_z8 = _make_qlf_data_dex(
+    log_Lbols_umeda26_z8, log_phi_umeda26_z8, err_lo_umeda26_z8, err_hi_umeda26_z8,
+    r"Umeda+26 $7<z<9$")
+
 # --- Kokorev+24 ---
 qlf_kokorev24_z5 = _make_qlf_data_sym(
     log_Lbols_kokorev24_z5, numdens_kokorev24_z5, err_numdens_kokorev24_z5,
@@ -210,10 +275,12 @@ qlf_bulichi26_z5 = _make_qlf_data_asym(
 )
 
 # --- Convenience dict: all LRD QLFs grouped by approximate redshift ---
+# (Referee revision, Oct 2026: Greene+24 replaced by its revised-L_bol update
+# Greene+26, and Umeda+26 added. The Greene+24 objects above stay defined.)
 lrd_qlf_data = {
-    '5.0': [qlf_greene24_z5, qlf_matthee24],
-    '6.0': [qlf_greene24_z5, qlf_matthee24],
-    '7.0': [qlf_greene24_z7],
+    '5.0': [qlf_greene26_z5, qlf_matthee24],
+    '6.0': [qlf_greene26_z5, qlf_umeda26_z6, qlf_matthee24],
+    '7.0': [qlf_greene26_z7, qlf_umeda26_z8],
 }
 
 # --- Bulichi+26 mid-IR AGN, grouped by redshift bin center ---

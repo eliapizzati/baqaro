@@ -18,6 +18,7 @@ defaults. Individual scripts may still shadow them locally for testing
 """
 
 import os
+import re
 from dataclasses import dataclass
 
 
@@ -75,7 +76,7 @@ class SimSpec:
     #              the digitize range, are never selected as roots, and being
     #              alive cannot enter via closure either, so they are silently
     #              DROPPED. At 15.5 this bites only below z ~ 0.16, where the
-    #              2800 Mpc/h boxes first produce haloes above 10^15.5 (14 of
+    #              2.8 cGpc boxes first produce haloes above 10^15.5 (14 of
     #              them by z=0, the largest 10^15.63).
     #   n_bins   : chosen to give ~0.25 dex bins across [log_M_lo, log_M_hi].
     #
@@ -247,7 +248,185 @@ max_snap = int(os.environ.get("BAQARO_MAX_SNAP", str(SIM.max_snap)))
 #   merger_delay_mode  — halo merger-timing classification
 #                        (BAQARO_MERGER_DELAY_MODE, default "instant_new").
 fold_subhalo_mass = env_bool("BAQARO_FOLD_SUBHALO_MASS", True)
-merger_delay_mode = os.environ.get("BAQARO_MERGER_DELAY_MODE", "instant_new")
+
+# Merger-timing modes understood by ``core_functions.halo_mass_histories_saver
+# .get_merger_trees`` (and appended to halo-product filenames when not
+# "instant_old").
+MERGER_DELAY_MODES = (
+    "instant_old",
+    "instant_new",
+    "no_merge",
+)
+MERGER_DELAY_MODE_ALIASES = {
+}
+
+
+# Product GENERATION tag (2026-09-09): ``<mode>_v<N>`` names a fresh generation
+# of the halo products (arrays, trees, reverse index, subset + eager caches,
+# multinode partitions, forward runs, training files) built with the SAME
+# physics as ``<mode>``. The tag is part of every filename because every
+# builder appends the full mode token, so a new generation never overwrites or
+# reuses an older one -- the only way to rebuild the production inputs without
+# touching the files the published products were made from. Behaviour is
+# decided on the FAMILY (``merger_mode_family``); the tag is naming only.
+# ``instant_new_v2`` = the first regeneration after the SinkTrackId repair (unwrapped sink
+# targets, Bug-#13 fold on the right parents). No tag = generation 1.
+PRODUCT_GENERATION_RE = re.compile(r"^(?P<family>.+?)_v(?P<gen>[1-9]\d*)$")
+
+
+def split_merger_delay_mode(mode):
+    """``(family, generation)`` of a mode token; generation is None when untagged."""
+    m = PRODUCT_GENERATION_RE.match(str(mode))
+    if m is None:
+        return str(mode), None
+    return m.group("family"), int(m.group("gen"))
+
+
+def merger_mode_family(mode):
+    """The mode that decides behaviour: the token with its ``_v<N>`` tag stripped."""
+    return split_merger_delay_mode(mode)[0]
+
+
+def with_generation(family, generation):
+    """``family`` tagged with ``_v<generation>`` (None / 1 -> untagged)."""
+    return family if generation in (None, 1) else f"{family}_v{int(generation)}"
+
+
+def canonical_merger_delay_mode(mode, warn=True):
+    """Map a legacy mode name to its canonical one; unknown names pass through.
+    A ``_v<N>`` generation tag is preserved on the canonical family."""
+    family, gen = split_merger_delay_mode(mode)
+    canon = MERGER_DELAY_MODE_ALIASES.get(family, family)
+    if warn and canon != family:
+        import warnings
+        warnings.warn(f"merger_delay_mode={family!r} is a legacy alias of {canon!r}; "
+                      f"using {canon!r}",
+                      DeprecationWarning, stacklevel=2)
+    return with_generation(canon, gen)
+
+
+
+
+def is_merger_delay_mode(mode):
+    """True for a usable canonical mode (one of MERGER_DELAY_MODES), with or
+    without a ``_v<N>`` generation tag."""
+    family = merger_mode_family(mode)
+    return family in MERGER_DELAY_MODES
+
+
+# Default = the fiducial's halo generation (utils/fiducial.py, 2026-10-25):
+# a bare run reads the generation-2 products; a max_snap without them fails loudly.
+from baqaro.utils import fiducial as _fid_mode   # literals only, safe here
+merger_delay_mode = canonical_merger_delay_mode(
+    os.environ.get("BAQARO_MERGER_DELAY_MODE", _fid_mode.MERGER_DELAY_MODE))
+
+# --- Halo-mass definition (2026-11-06) ---------------------------------------
+# Which per-subhalo mass the halo-history arrays hold (``halo_mass_histories_saver``
+# reads it; every consumer inherits it through the ``_mdef_{key}`` filename token,
+# which ``halo_histories_name`` and ``RunIdentity.halo_tokens`` append right after
+# the merger-mode token). ``lastmax`` is the historical definition and emits no
+# token, so every pre-2026-11 filename is unchanged.
+#
+#   key              per-snapshot mass                       over time
+#   lastmax          Subhalos/LastMaxMass                    HBT's own running peak of Mbound
+#   nested_peak      nested_sum(Mbound)                      running max over snapshots
+#   nested           nested_sum(Mbound)                      raw, forward-filled after death
+#   m200c_incl_peak  BoundM200Crit + nested sats within R200 running max  (the SO-like inclusive mass)
+#   m200c_incl       same                                    raw, forward-filled
+#   mbound_incl_peak Mbound + nested sats within R200c       running max  (bound-inclusive, no pseudo-evolution)
+#   mbound_incl      same                                    raw, forward-filled
+#   mbound_peak    Mbound                       running max (gate: must reproduce lastmax)
+#   mbound         Mbound                       raw, forward-filled
+#   m200c_peak     BoundM200Crit                running max
+#   m200c          BoundM200Crit                raw, forward-filled
+#
+# ``nested_sum`` = the subhalo's own Mbound plus the Mbound of everything nested
+# below it (Subhalos/NestedParentTrackId, any depth) = the FoF group's bound mass
+# (``hbt_catalog.nested_sum``; measured equal to the HostHaloId sum).
+# ``m200c_incl`` = the subhalo's BoundM200Crit (its own bound particles inside its
+# 200 rho_crit radius) plus the Mbound of every subhalo nested below it, any depth,
+# whose centre lies inside that radius (periodic distances): the spherical-overdensity
+# inclusive mass that SOAP's M200c measures, minus the unbound particles in the
+# sphere; unlike the FoF-bound nested sum it does not count bridged or infalling
+# neighbours outside R200c (2026-11-06). The sub-threshold mass fold is OFF for both inclusive
+# families, which already contain their sub-threshold substructure.
+@dataclass(frozen=True)
+class HaloMassDef:
+    field: str            # HBT dataset under Subhalos/
+    nested: bool          # sum over the NestedParentTrackId hierarchy (FoF-bound mass)
+    peak: bool            # running maximum over snapshots (else forward fill)
+    so_incl: bool = False  # + nested subhalos within the object's BoundR200Crit (SO-like)
+
+    @property
+    def inclusive(self):
+        """Contains its own substructure: the fold must be off."""
+        return self.nested or self.so_incl
+
+
+HALO_MASS_DEFS = {
+    "lastmax": HaloMassDef("LastMaxMass", False, False),
+    "nested_peak": HaloMassDef("Mbound", True, True),
+    "nested": HaloMassDef("Mbound", True, False),
+    "mbound_peak": HaloMassDef("Mbound", False, True),
+    "mbound": HaloMassDef("Mbound", False, False),
+    "m200c_peak": HaloMassDef("BoundM200Crit", False, True),
+    "m200c": HaloMassDef("BoundM200Crit", False, False),
+    "m200c_incl_peak": HaloMassDef("BoundM200Crit", False, True, so_incl=True),
+    "m200c_incl": HaloMassDef("BoundM200Crit", False, False, so_incl=True),
+    # bound mass of the object + nested subhalos within its R200c: no FoF bridging (satellites
+    # beyond R200c excluded) and no pseudo-evolution (the base is the bound mass, not an SO mass)
+    "mbound_incl_peak": HaloMassDef("Mbound", False, True, so_incl=True),
+    "mbound_incl": HaloMassDef("Mbound", False, False, so_incl=True),
+}
+INCLUSIVE_KEY_PREFIXES = ("nested", "m200c_incl", "mbound_incl")   # mirrored in run_identity (import-free)
+HALO_MASS_DEF_DEFAULT = _fid_mode.HALO_MASS_DEF
+
+
+def canonical_halo_mass_def(key):
+    """Validate a halo-mass-definition key (``BAQARO_HALO_MASS_DEF``); empty = default."""
+    key = (key or "").strip() or HALO_MASS_DEF_DEFAULT
+    if key not in HALO_MASS_DEFS:
+        raise ValueError(f"unknown halo-mass definition {key!r}; "
+                         f"BAQARO_HALO_MASS_DEF must be one of {sorted(HALO_MASS_DEFS)}")
+    return key
+
+
+def halo_mass_def_token(key):
+    """``""`` for ``lastmax`` (no token, historical names unchanged), else ``_mdef_{key}``."""
+    key = canonical_halo_mass_def(key)
+    return "" if key == "lastmax" else f"_mdef_{key}"
+
+
+def is_nested_def(key):
+    return HALO_MASS_DEFS[canonical_halo_mass_def(key)].nested
+
+
+def is_inclusive_def(key):
+    return HALO_MASS_DEFS[canonical_halo_mass_def(key)].inclusive
+
+
+def is_peak_def(key):
+    return HALO_MASS_DEFS[canonical_halo_mass_def(key)].peak
+
+
+halo_mass_def = canonical_halo_mass_def(os.environ.get("BAQARO_HALO_MASS_DEF", ""))
+
+
+def check_fold_for_halo_mass_def(fold, key):
+    """The sub-threshold mass fold deposits a sub-threshold satellite's mass on the parent it sinks
+    into; a NESTED definition already holds that satellite inside the parent's mass
+    (while nested, and in the parent's own Mbound after the sink), so folding would
+    count it twice. Nested keys therefore require ``fold_subhalo_mass=False`` (the
+    name carries no ``_foldmass``); raise otherwise, both in the saver and in every
+    consumer, so a wrong launch fails before touching data."""
+    key = canonical_halo_mass_def(key)
+    if fold and HALO_MASS_DEFS[key].inclusive:
+        raise ValueError(f"halo-mass definition {key!r} is inclusive, it already contains "
+                         "the sub-threshold substructure the fold would deposit: set "
+                         "BAQARO_FOLD_SUBHALO_MASS=0 with BAQARO_HALO_MASS_DEF=" + key)
+
+
+check_fold_for_halo_mass_def(fold_subhalo_mass, halo_mass_def)
 
 # Subsample geometry aliases (resolution-dependent; see SimSpec docstring).
 subsample_log_M_lo = SIM.subsample_log_M_lo
@@ -329,6 +508,8 @@ from baqaro.utils import fiducial as _fid
 
 FIDUCIAL_GROWTH_SUM_MAX = _fid.GROWTH_SUM_MAX            # ~498x M_BH growth/snap
 FIDUCIAL_MADAU_FEFF_CORRECTION = _fid.MADAU_FEFF_CORRECTION  # -> `_feffcorr` token
+FIDUCIAL_ADAF_ETA_CRIT = _fid.ADAF_ETA_CRIT              # 0 = off; >0 -> `_adaf{eta}` token
+FIDUCIAL_ADAF_MASS_BUDGET = _fid.ADAF_MASS_BUDGET        # "consistent" | "wind" -> `_adaf{eta}wind`
 FIDUCIAL_SMOOTH_TRAINING = _fid.SMOOTH_TRAINING          # SG pre-smoothing of training curves
 FIDUCIAL_NOTES_TRAINING = _fid.NOTES_TRAINING            # training HDF5 notes token
 FIDUCIAL_NOTES_EMULATION = _fid.NOTES_EMULATION          # emulator .xz notes token
@@ -341,13 +522,19 @@ FIDUCIAL_BESTFIT_NAME = _fid.BESTFIT_NAME
 
 
 def halo_histories_name(max_snap_=None, nbound_threshold=40,
-                        halo_filtering_mode="global", tdyn_fraction=None):
+                        halo_filtering_mode="global", tdyn_fraction=None, *,
+                        simulation_name_=None, fold_subhalo_mass_=None,
+                        merger_delay_mode_=None, halo_mass_def_=None):
     """Canonical `name_file_halos` for the halo-history .npy products.
 
     Returns
-    ``{sim}_maxsnap{N}_nboundthresh{T}_halofilter_{mode}_tdynfraction_{f}[_foldmass][_{merger_delay_mode}]``
+    ``{sim}_maxsnap{N}_nboundthresh{T}_halofilter_{mode}_tdynfraction_{f}[_foldmass][_{merger_delay_mode}][_mdef_{key}]``
     — i.e. the SAME string `halo_mass_histories_saver.py` writes and
-    `plotting_common/load_data_to_plot.py` reads.
+    `plotting_common/load_data_to_plot.py` reads. The keyword-only ``*_``
+    arguments override the module aliases (``simulation_name``,
+    ``fold_subhalo_mass``, ``merger_delay_mode``, ``halo_mass_def``); the four
+    producers and the saver pass their own resolved values so the name can
+    never disagree with the arrays they load (2026-11-06, the single builder).
 
     ⚠ The trailing `_foldmass` / `_{merger_delay_mode}` tokens are NOT optional
     decoration — both variants coexist on disk, e.g. `..._tdynfraction_0.2.npy`
@@ -359,19 +546,128 @@ def halo_histories_name(max_snap_=None, nbound_threshold=40,
     """
     ms = max_snap if max_snap_ is None else max_snap_
     tf = tdyn_fraction_default if tdyn_fraction is None else tdyn_fraction
+    sim = simulation_name if simulation_name_ is None else simulation_name_
+    fold = fold_subhalo_mass if fold_subhalo_mass_ is None else fold_subhalo_mass_
+    mode = merger_delay_mode if merger_delay_mode_ is None else merger_delay_mode_
+    mdef = halo_mass_def if halo_mass_def_ is None else halo_mass_def_
     name = "{}_maxsnap{}_nboundthresh{}_halofilter_{}_tdynfraction_{}".format(
-        simulation_name, ms, nbound_threshold, halo_filtering_mode, tf)
-    if fold_subhalo_mass:
+        sim, ms, nbound_threshold, halo_filtering_mode, tf)
+    if fold:
         name += "_foldmass"
-    if merger_delay_mode != "instant_old":
-        name += "_{}".format(merger_delay_mode)
+    if mode != "instant_old":
+        name += "_{}".format(mode)
+    name += halo_mass_def_token(mdef)
     return name
 
 
-def growth_feff_suffix():
-    """Filename suffix for the growth-cap + madau-f_eff model variants.
+def adaf_eta_crit_from_env():
+    """The ADAF critical Eddington ratio of this run, read from the env.
 
-    Returns the ``_g{cap}[_feffcorr]`` tokens (in that order) that
+    ``BAQARO_ADAF_ETA_CRIT`` (default ``FIDUCIAL_ADAF_ETA_CRIT`` = 0 = off). Any
+    value > 0 switches the radiatively inefficient luminosity regime on in the
+    engines (``bh_accretion_fast.evolve_BHs_fast(adaf_eta_crit=)``): for
+    eta < eta_crit the luminosity is ``L_bol * eta / eta_crit`` (Habouzit+22
+    eq. for f_Edd <= 0.1, after Churazov+05) and the mass budget uses the same
+    eps_eff = eps * eta/eta_crit, i.e. (1 - eps_eff) per sub-step (consistent
+    budget, 2026-10-13). Habouzit+22 use 0.1. The same parse feeds ``adaf_suffix`` so the
+    filename token can never disagree with the physics run. An empty string
+    means "unset" (fiducial); anything that is not a finite number >= 0 raises.
+    """
+    raw = os.environ.get("BAQARO_ADAF_ETA_CRIT", "").strip()
+    if raw == "":
+        val = float(FIDUCIAL_ADAF_ETA_CRIT)
+    else:
+        try:
+            val = float(raw)
+        except ValueError:
+            raise ValueError(f"BAQARO_ADAF_ETA_CRIT={raw!r} is not a number "
+                             "(use e.g. 0.1; 0 or unset = off)") from None
+    if not (val >= 0.0) or val == float("inf"):      # also rejects NaN
+        raise ValueError(f"BAQARO_ADAF_ETA_CRIT={raw!r} must be a finite number >= 0 "
+                         "(0 = off, 0.1 = Habouzit+22)")
+    return val
+
+
+def adaf_mass_budget_from_env():
+    """Where the ADAF regime's unradiated energy goes, read from the env.
+
+    ``BAQARO_ADAF_MASS_BUDGET`` (default ``FIDUCIAL_ADAF_MASS_BUDGET`` =
+    ``"wind"`` since 2026-10-26): ``consistent`` = advected into the BH, eps_eff in the mass
+    budget; ``wind`` = carried off by an outflow, so the mass growth is the
+    no-ADAF one and only L_bol is dimmed (``bh_accretion_fast.evolve_BHs_fast(
+    adaf_mass_budget=)``). Implemented in every producer since 2026-10-25
+    (``main_evolution``, ``main_evolution_chunked``, ``main_evolution_full_history``,
+    ``main_training``/``run_single_model``, the DRW generator). Anything else raises.
+    """
+    raw = os.environ.get("BAQARO_ADAF_MASS_BUDGET", "").strip().lower()
+    val = raw or FIDUCIAL_ADAF_MASS_BUDGET
+    if val not in ("consistent", "wind"):
+        raise ValueError(f"BAQARO_ADAF_MASS_BUDGET={raw!r}: expected 'consistent' or 'wind'")
+    return val
+
+
+def check_adaf_feff(adaf_eta_crit, adaf_mass_budget, madau_feff_correction, *, producer="run"):
+    """Refuse the one ADAF configuration whose mean growth is silently wrong.
+
+    Under the CONSISTENT budget the transfer-table path (Branch B) and Branch C
+    apply eps_eff at the median eta and recover the mean growth only through the
+    ADAF-aware f_eff grid (``madau_feff.feff_per_halo``). With the f_eff correction
+    OFF that mean is biased (>2% where the regime bites, in both eps models: the
+    ``test_adaf_growth_consistency`` gate measures it), yet the product would carry a
+    valid-looking ``_adaf{eta}`` token without ``_feffcorr`` (review M2, 2026-10-25).
+    The WIND budget runs the kernels with ADAF off, so it is unaffected. Every
+    driver calls this right after the env parse; ``BAQARO_ALLOW_ADAF_NOFEFF=1``
+    downgrades the error to a warning for deliberate A/B diagnostics.
+    """
+    if adaf_eta_crit > 0.0 and adaf_mass_budget == "consistent" and not madau_feff_correction:
+        msg = (f"[ADAF] {producer}: BAQARO_ADAF_ETA_CRIT={adaf_eta_crit:g} with the consistent "
+               "mass budget needs BAQARO_MADAU_FEFF_CORRECTION=1: without the ADAF-aware f_eff "
+               "grid the table (Branch B) and Branch C mean growth is biased (>2% where the regime "
+               "bites). Set BAQARO_MADAU_FEFF_CORRECTION=1, use BAQARO_ADAF_MASS_BUDGET=wind, or "
+               "BAQARO_ALLOW_ADAF_NOFEFF=1 for a deliberate diagnostic.")
+        if env_bool("BAQARO_ALLOW_ADAF_NOFEFF", False):
+            print("WARNING " + msg)
+        else:
+            raise ValueError(msg)
+
+
+def adaf_suffix(eta_crit=None, mass_budget=None):
+    """``_adaf{eta_crit}[wind]`` when the ADAF regime is on, else ``""``.
+
+    ``eta_crit`` defaults to ``adaf_eta_crit_from_env()`` and ``mass_budget`` to
+    ``adaf_mass_budget_from_env()``. Rendered with ``:g`` (``0.1 -> _adaf0.1``,
+    ``0.01 -> _adaf0.01``), in the same style as the ``_g{cap}`` token; the
+    ``wind`` budget appends ``wind`` (``_adaf0.03wind``). Emitted by
+    ``growth_feff_suffix`` for every reader and appended inline, right after
+    ``_feffcorr``, by the four producers (``main_evolution``,
+    ``main_evolution_chunked``, ``main_evolution_full_history``, ``main_training``).
+    """
+    from baqaro.utils.run_identity import adaf_token
+    val = adaf_eta_crit_from_env() if eta_crit is None else float(eta_crit)
+    budget = adaf_mass_budget_from_env() if mass_budget is None else mass_budget
+    try:
+        return adaf_token(val, budget)
+    except ValueError:
+        raise ValueError("BAQARO_ADAF_MASS_BUDGET=wind needs the ADAF regime on "
+                         "(BAQARO_ADAF_ETA_CRIT > 0)") from None
+
+
+def refuse_adaf_wind(producer):
+    """Raise if BAQARO_ADAF_MASS_BUDGET=wind reaches a producer that does not implement it.
+
+    No producer calls this any more (all five were ported on 2026-10-25); kept for a
+    future producer that rebuilds BH growth and has not been taught the budget.
+    """
+    if adaf_eta_crit_from_env() > 0.0 and adaf_mass_budget_from_env() == "wind":
+        raise NotImplementedError(
+            f"BAQARO_ADAF_MASS_BUDGET=wind is not implemented in {producer}: running it "
+            f"here would write a `wind` token over consistent-budget physics.")
+
+
+def growth_feff_suffix():
+    """Filename suffix for the growth-cap + madau-f_eff (+ ADAF) model variants.
+
+    Returns the ``_g{cap}[_feffcorr][_adaf{eta}]`` tokens (in that order) that
     ``main_training.py`` appends to a run's ``name_file`` AFTER the
     ``_sub_{subset_tag}`` token, read from the env at call time:
 
@@ -380,6 +676,8 @@ def growth_feff_suffix():
       ``=50`` to disable the cap and drop the token)
     - ``BAQARO_MADAU_FEFF_CORRECTION`` (default ON ⇒ ``_feffcorr``; set ``=0`` to
       drop it)
+    - ``BAQARO_ADAF_ETA_CRIT`` (default 0 = off ⇒ no token; ``=0.1`` ⇒
+      ``_adaf0.1``, see ``adaf_eta_crit_from_env``; added 2026-10-13)
 
     A bare reader therefore resolves to the ``_g6.21_feffcorr`` products;
     products built under a different cap need an explicit
@@ -390,20 +688,16 @@ def growth_feff_suffix():
     comparison plots) must call this rather than re-deriving it inline, so
     a capped/_feffcorr run resolves to the same filenames everywhere.
     """
-    suffix = ""
+    # The grammar itself lives in utils.run_identity (model_suffix); this reads the
+    # env and hands over. feff keeps its tolerant idiom (bit-identical to the
+    # runtime feff parses in main_evolution / main_training / the engines) rather
+    # than env_bool, so the _feffcorr token can never diverge from the physics.
+    from baqaro.utils.run_identity import model_suffix
     g = float(os.environ.get("BAQARO_GROWTH_SUM_MAX", str(FIDUCIAL_GROWTH_SUM_MAX)))
-    if g != 50.0:
-        suffix += f"_g{int(g)}" if float(g).is_integer() else f"_g{g:g}"
-    # feff keeps its existing tolerant idiom (bit-identical to the runtime feff
-    # parses in main_evolution / main_training / the engines) rather than
-    # env_bool, so the _feffcorr token can never diverge from the physics for
-    # any input. env_bool here is reserved for the strict-`== "1"` toggles.
     feff = (os.environ.get("BAQARO_MADAU_FEFF_CORRECTION",
                            "1" if FIDUCIAL_MADAU_FEFF_CORRECTION else "0")
             .strip().lower() not in ("0", "", "false", "no", "off"))
-    if feff:
-        suffix += "_feffcorr"
-    return suffix
+    return model_suffix(g, feff, adaf_eta_crit_from_env(), adaf_mass_budget_from_env())
 
 
 def physics_toggle_suffix():
@@ -441,4 +735,11 @@ def physics_toggle_suffix():
         suffix += "_tau0"
     if env_bool("BAQARO_FORCE_NO_SAMPLER", False):
         suffix += "_nosampler"
+    # Merger-physics knobs (2026-09-04): BAQARO_MERGER_FRACTION / _QMIN /
+    # _GW_LOSS -> ``_fmrg{f}`` / ``_qmin{q}`` / ``_gwloss{x}`` when off their
+    # defaults (1 / 0 / 0). Same parser as the drivers (merger_knobs).
+    from baqaro.core_functions.merger_knobs import (
+        merger_knob_suffix, read_merger_knobs_from_env,
+    )
+    suffix += merger_knob_suffix(*read_merger_knobs_from_env())
     return suffix

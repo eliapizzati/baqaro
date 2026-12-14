@@ -116,7 +116,7 @@ notes_file_emulation = os.environ.get("BAQARO_NOTES_FILE_EMULATION") or FIDUCIAL
 min_snap = 0
 erdf_model = "log_normal_evol_halo_mass"
 
-from baqaro.utils.sim_config import boxsize, N_particles_per_side, simulation_name, max_snap, fold_subhalo_mass, merger_delay_mode
+from baqaro.utils.sim_config import boxsize, N_particles_per_side, max_snap
 
 
 # --- Halo-data variant tokens (must match the emulator's training run) ---
@@ -131,21 +131,12 @@ else:
     from baqaro.core_functions.tree_subsample import resolve_subset_tag
     subset_tag = resolve_subset_tag(max_snap)
 
-name_file = "{}_erdf_{}_maxsnap_{}".format(simulation_name, erdf_model, max_snap)
-if fold_subhalo_mass:
-    name_file += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file += "_{}".format(merger_delay_mode)
-if notes_file_emulation is not None:
-    name_file += "_{}".format(notes_file_emulation)
-if subset_tag:
-    name_file += "_sub_{}".format(subset_tag)
-# Growth-cap + madau-f_eff tokens (after _sub_, matching main_training /
-# main_emulation / main_mcmc). Required so the emulator lookup here resolves
-# the SAME _g{cap}/_feffcorr emulators the chain was run against — otherwise
-# this analysis would load the uncapped / uncorrected emulators instead.
-from baqaro.utils.sim_config import growth_feff_suffix
-name_file += growth_feff_suffix()
+# The emulators' / chain's identity through the one grammar (utils.run_identity.RunIdentity), as main_mcmc
+# builds it: emulation notes, no bestfit (the hand-built chain here lacked the `_mdef_` token; 2026-11-19).
+from baqaro.utils.run_identity import RunIdentity
+run_identity = RunIdentity.from_env(bestfit_default=None, notes_file=notes_file_emulation or "",
+                                    subset_tag=subset_tag or "")
+name_file = run_identity.name_file
 # --- MCMC filename (derived from LIKELIHOOD_FLAGS, matches main_mcmc.py convention) ---
 # The chain file is named after which likelihoods were toggled on during the
 # MCMC run, joined by "+".  E.g. "mcmc_..._qlf+corr.h5".
@@ -154,9 +145,15 @@ name_file += growth_feff_suffix()
 # the in-source CONFIG value.
 mcmc_filename_notes = os.environ.get("BAQARO_MCMC_NOTES") or CONFIG["mcmc_filename_notes"]
 active_likelihoods = "+".join(k for k in ("qlf", "cerdf", "corr") if LIKELIHOOD_FLAGS.get(k, False))
-mcmc_filename = f"mcmc_{name_file}_{active_likelihoods}"
-if mcmc_filename_notes is not None:
-    mcmc_filename += f"_{mcmc_filename_notes}"
+# bounded chain name (utils/run_identity.py), resolved against an existing pre-rule chain
+mcmc_path_identity = run_identity.mcmc_file(get_output_path(source=source_dir), active_likelihoods,
+                                            mcmc_filename_notes)
+# BAQARO_MCMC_FILE=<chain.h5>: read that chain instead of the one the identity names. Extra chain
+# columns beyond the QSO emulators' parameters are dropped for the posterior predictives below.
+if os.environ.get("BAQARO_MCMC_FILE", "").strip():
+    mcmc_path_identity = os.environ["BAQARO_MCMC_FILE"].strip()
+    print(f"BAQARO_MCMC_FILE: reading {mcmc_path_identity}")
+mcmc_filename = os.path.basename(mcmc_path_identity)[:-len(".h5")]
 
 
 # ==========================================
@@ -176,7 +173,7 @@ emulator_flags = {
     "qhmf": PLOT_FLAGS["corr"],
 }
 
-emulators = load_emulators(path_out, name_file, emulator_flags)
+emulators = load_emulators(path_out, run_identity, emulator_flags)
 
 # All emulators share the same parameter names and ranges (they were trained
 # on the same Latin hypercube), so grab them from whichever one loaded.
@@ -191,7 +188,7 @@ print(f"Ranges: {param_ranges}")
 # LOAD MCMC CHAIN
 # ==========================================
 
-mcmc_path = path_out / "mcmc" / f"{mcmc_filename}.h5"
+mcmc_path = Path(mcmc_path_identity)
 print(f"\nReading MCMC backend: {mcmc_path}")
 if not mcmc_path.exists():
     raise FileNotFoundError(f"Could not find MCMC file at {mcmc_path}")
@@ -234,6 +231,10 @@ if burnin >= n_steps_chain:
     burnin = _clamped
 
 flat_samples = reader.get_chain(discard=burnin, flat=True, thin=thin)
+if flat_samples.ndim == 2 and flat_samples.shape[1] > len(param_names):
+    print(f"Chain has {flat_samples.shape[1]} parameters, the QSO emulators {len(param_names)}: "
+          f"the last {flat_samples.shape[1] - len(param_names)} column(s) are dropped here.")
+    flat_samples = flat_samples[:, :len(param_names)]
 if flat_samples.size == 0:
     raise RuntimeError(
         f"No posterior samples after burn-in={burnin}, thin={thin} on a chain of "

@@ -151,7 +151,7 @@ def _fused_branch_a_serial(
     Z, mus, sigmas, M_BHs,
     growth_const, rad_eff, inv_1_minus_rad_eff, factor_csi,
     use_madau, mA, mB, mC,
-    L_bols, growth_max,
+    L_bols, growth_max, adaf_eta_crit,
 ):
     """Branch A kernel — serial (nogil), used by joblib threading workers.
 
@@ -171,6 +171,7 @@ def _fused_branch_a_serial(
         growth = 0.0
         eta_last = 0.0
         eps_last = rad_eff
+        eps = rad_eff
 
         # Loop over sub-steps, accumulating dimensionless growth exponent
         for j in range(n_steps):
@@ -186,14 +187,20 @@ def _fused_branch_a_serial(
                     eps = 0.0
                 if eps > 0.999:
                     eps = 0.999
+                if adaf_eta_crit > 0.0 and eta < adaf_eta_crit:
+                    eps *= eta / adaf_eta_crit        # ADAF: eps falls linearly below eta_crit
                 growth += eta * (1.0 - eps) * inv_1_minus_rad_eff * growth_const
             else:
-                growth += eta * growth_const
+                if adaf_eta_crit > 0.0 and eta < adaf_eta_crit:
+                    eps = rad_eff * eta / adaf_eta_crit
+                    growth += eta * (1.0 - eps) * inv_1_minus_rad_eff * growth_const
+                else:
+                    eps = rad_eff
+                    growth += eta * growth_const
             # Save last sub-step's eta and eps for luminosity calculation
             if j == n_steps - 1:
                 eta_last = eta
-                if use_madau:
-                    eps_last = eps
+                eps_last = eps
 
         # Apply safety clamps and compute final mass + luminosity
         if growth > growth_max:
@@ -203,7 +210,7 @@ def _fused_branch_a_serial(
             m_new = 1e15
         M_BHs[i] = m_new
         # L_bol uses last sub-step's eta (instantaneous luminosity)
-        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi
+        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi   # eps_last includes the ADAF factor
         if lbol > 1e20:
             lbol = 1e20
         L_bols[i] = lbol
@@ -214,7 +221,7 @@ def _fused_branch_a_parallel(
     Z, mus, sigmas, M_BHs,
     growth_const, rad_eff, inv_1_minus_rad_eff, factor_csi,
     use_madau, mA, mB, mC,
-    L_bols, growth_max,
+    L_bols, growth_max, adaf_eta_crit,
 ):
     """Branch A kernel — parallel (prange), used in single-process mode."""
     LN10 = 2.302585092994046
@@ -227,6 +234,7 @@ def _fused_branch_a_parallel(
         growth = 0.0
         eta_last = 0.0
         eps_last = rad_eff
+        eps = rad_eff
 
         for j in range(n_steps):
             eta = np.exp((mu_i + sig_i * float(Z[i, j])) * LN10)
@@ -239,13 +247,19 @@ def _fused_branch_a_parallel(
                     eps = 0.0
                 if eps > 0.999:
                     eps = 0.999
+                if adaf_eta_crit > 0.0 and eta < adaf_eta_crit:
+                    eps *= eta / adaf_eta_crit        # ADAF: eps falls linearly below eta_crit
                 growth += eta * (1.0 - eps) * inv_1_minus_rad_eff * growth_const
             else:
-                growth += eta * growth_const
+                if adaf_eta_crit > 0.0 and eta < adaf_eta_crit:
+                    eps = rad_eff * eta / adaf_eta_crit
+                    growth += eta * (1.0 - eps) * inv_1_minus_rad_eff * growth_const
+                else:
+                    eps = rad_eff
+                    growth += eta * growth_const
             if j == n_steps - 1:
                 eta_last = eta
-                if use_madau:
-                    eps_last = eps
+                eps_last = eps
 
         if growth > growth_max:
             growth = growth_max
@@ -253,7 +267,7 @@ def _fused_branch_a_parallel(
         if m_new > 1e15:
             m_new = 1e15
         M_BHs[i] = m_new
-        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi
+        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi   # eps_last includes the ADAF factor
         if lbol > 1e20:
             lbol = 1e20
         L_bols[i] = lbol
@@ -289,7 +303,7 @@ def _fused_branch_c_serial(
     Z_lbol, mus, sigmas, feff_arr, M_BHs,
     growth_const_total, rad_eff, inv_1_minus_rad_eff, factor_csi,
     use_madau, mA, mB, mC,
-    L_bols, growth_max, use_arithmetic_mean,
+    L_bols, growth_max, use_arithmetic_mean, adaf_eta_crit,
 ):
     """Branch C kernel — serial (nogil). Analytical mean growth + single eta draw for Lbol.
 
@@ -327,10 +341,16 @@ def _fused_branch_c_serial(
                 eps_med = 0.0
             if eps_med > 0.999:
                 eps_med = 0.999
+            if adaf_eta_crit > 0.0 and eta_med < adaf_eta_crit:
+                eps_med *= eta_med / adaf_eta_crit      # ADAF at the median; f_eff restores the mean
             feff_i = float(feff_arr[i])
             growth = eta_growth * (1.0 - eps_med) * inv_1_minus_rad_eff * feff_i * growth_const_total
         else:
-            growth = eta_growth * growth_const_total
+            if adaf_eta_crit > 0.0 and eta_med < adaf_eta_crit:
+                eps_med = rad_eff * eta_med / adaf_eta_crit
+                growth = eta_growth * (1.0 - eps_med) * inv_1_minus_rad_eff * float(feff_arr[i]) * growth_const_total
+            else:
+                growth = eta_growth * growth_const_total
 
         if growth > growth_max:
             growth = growth_max
@@ -352,6 +372,9 @@ def _fused_branch_c_serial(
             if eps_lbol > 0.999:
                 eps_lbol = 0.999
         lbol = m_new * eta_lbol * (eps_lbol / rad_eff) * factor_csi
+        if adaf_eta_crit > 0.0 and eta_lbol < adaf_eta_crit:
+            # ADAF regime (Habouzit+22 / Churazov+05): L -> L * eta/eta_crit
+            lbol *= eta_lbol / adaf_eta_crit
         if lbol > 1e20:
             lbol = 1e20
         L_bols[i] = lbol
@@ -362,7 +385,7 @@ def _fused_branch_c_parallel(
     Z_lbol, mus, sigmas, feff_arr, M_BHs,
     growth_const_total, rad_eff, inv_1_minus_rad_eff, factor_csi,
     use_madau, mA, mB, mC,
-    L_bols, growth_max, use_arithmetic_mean,
+    L_bols, growth_max, use_arithmetic_mean, adaf_eta_crit,
 ):
     """Branch C kernel — parallel (prange). Analytical mean growth + single eta draw for Lbol."""
     LN10 = 2.302585092994046
@@ -388,10 +411,16 @@ def _fused_branch_c_parallel(
                 eps_med = 0.0
             if eps_med > 0.999:
                 eps_med = 0.999
+            if adaf_eta_crit > 0.0 and eta_med < adaf_eta_crit:
+                eps_med *= eta_med / adaf_eta_crit      # ADAF at the median; f_eff restores the mean
             feff_i = float(feff_arr[i])
             growth = eta_growth * (1.0 - eps_med) * inv_1_minus_rad_eff * feff_i * growth_const_total
         else:
-            growth = eta_growth * growth_const_total
+            if adaf_eta_crit > 0.0 and eta_med < adaf_eta_crit:
+                eps_med = rad_eff * eta_med / adaf_eta_crit
+                growth = eta_growth * (1.0 - eps_med) * inv_1_minus_rad_eff * float(feff_arr[i]) * growth_const_total
+            else:
+                growth = eta_growth * growth_const_total
 
         if growth > growth_max:
             growth = growth_max
@@ -412,6 +441,9 @@ def _fused_branch_c_parallel(
             if eps_lbol > 0.999:
                 eps_lbol = 0.999
         lbol = m_new * eta_lbol * (eps_lbol / rad_eff) * factor_csi
+        if adaf_eta_crit > 0.0 and eta_lbol < adaf_eta_crit:
+            # ADAF regime (Habouzit+22 / Churazov+05): L -> L * eta/eta_crit
+            lbol *= eta_lbol / adaf_eta_crit
         if lbol > 1e20:
             lbol = 1e20
         L_bols[i] = lbol
@@ -454,6 +486,7 @@ def _fused_branch_b_serial(
     fw_z_thresh,              # float64: z threshold (0 = pure table)
     L_bols, growth_max,
     feff_arr,                 # float64[N]: madau f_eff per halo (1.0 = correction off)
+    adaf_eta_crit,            # float64: ADAF critical eta (0.0 = off)
 ):
     """Branch B-2D kernel — serial (nogil), used by joblib threading workers.
 
@@ -482,10 +515,16 @@ def _fused_branch_b_serial(
                 eps_last = 0.0
             if eps_last > 0.999:
                 eps_last = 0.999
+            if adaf_eta_crit > 0.0 and eta_last < adaf_eta_crit:
+                eps_last *= eta_last / adaf_eta_crit    # ADAF: eps falls linearly below eta_crit
             eff_eta_last = eta_last * (1.0 - eps_last) * inv_1_minus_rad_eff
         else:
-            eps_last = rad_eff
-            eff_eta_last = eta_last
+            if adaf_eta_crit > 0.0 and eta_last < adaf_eta_crit:
+                eps_last = rad_eff * eta_last / adaf_eta_crit
+                eff_eta_last = eta_last * (1.0 - eps_last) * inv_1_minus_rad_eff
+            else:
+                eps_last = rad_eff
+                eff_eta_last = eta_last
 
         # Last step's contribution to total growth
         growth = eff_eta_last * growth_const
@@ -504,9 +543,15 @@ def _fused_branch_b_serial(
                 eps_med = 0.0
             if eps_med > 0.999:
                 eps_med = 0.999
+            if adaf_eta_crit > 0.0 and median_eta < adaf_eta_crit:
+                eps_med *= median_eta / adaf_eta_crit   # ADAF at the median; f_eff restores the mean
             mu_scale = median_eta * (1.0 - eps_med) * inv_1_minus_rad_eff
         else:
-            mu_scale = np.exp(mu_i * LN10)
+            median_eta = np.exp(mu_i * LN10)
+            if adaf_eta_crit > 0.0 and median_eta < adaf_eta_crit:
+                mu_scale = median_eta * (1.0 - rad_eff * median_eta / adaf_eta_crit) * inv_1_minus_rad_eff
+            else:
+                mu_scale = median_eta
         # f_eff correction: restore the per-sub-step mean (feff_arr is
         # all-1.0 when the correction is off -> bit-identical to before).
         mu_scale *= feff_arr[i]
@@ -584,7 +629,7 @@ def _fused_branch_b_serial(
             m_new = 1e15
         M_BHs[i] = m_new
 
-        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi
+        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi   # eps_last includes the ADAF factor
         if lbol > 1e20:
             lbol = 1e20
         L_bols[i] = lbol
@@ -605,6 +650,7 @@ def _fused_branch_b_parallel(
     fw_z_thresh,
     L_bols, growth_max,
     feff_arr,                 # float64[N]: madau f_eff per halo (1.0 = correction off)
+    adaf_eta_crit,            # float64: ADAF critical eta (0.0 = off)
 ):
     """Branch B-2D kernel — parallel (prange), used in single-process mode.
 
@@ -627,10 +673,16 @@ def _fused_branch_b_parallel(
                 eps_last = 0.0
             if eps_last > 0.999:
                 eps_last = 0.999
+            if adaf_eta_crit > 0.0 and eta_last < adaf_eta_crit:
+                eps_last *= eta_last / adaf_eta_crit    # ADAF: eps falls linearly below eta_crit
             eff_eta_last = eta_last * (1.0 - eps_last) * inv_1_minus_rad_eff
         else:
-            eps_last = rad_eff
-            eff_eta_last = eta_last
+            if adaf_eta_crit > 0.0 and eta_last < adaf_eta_crit:
+                eps_last = rad_eff * eta_last / adaf_eta_crit
+                eff_eta_last = eta_last * (1.0 - eps_last) * inv_1_minus_rad_eff
+            else:
+                eps_last = rad_eff
+                eff_eta_last = eta_last
 
         growth = eff_eta_last * growth_const
 
@@ -644,9 +696,15 @@ def _fused_branch_b_parallel(
                 eps_med = 0.0
             if eps_med > 0.999:
                 eps_med = 0.999
+            if adaf_eta_crit > 0.0 and median_eta < adaf_eta_crit:
+                eps_med *= median_eta / adaf_eta_crit   # ADAF at the median; f_eff restores the mean
             mu_scale = median_eta * (1.0 - eps_med) * inv_1_minus_rad_eff
         else:
-            mu_scale = np.exp(mu_i * LN10)
+            median_eta = np.exp(mu_i * LN10)
+            if adaf_eta_crit > 0.0 and median_eta < adaf_eta_crit:
+                mu_scale = median_eta * (1.0 - rad_eff * median_eta / adaf_eta_crit) * inv_1_minus_rad_eff
+            else:
+                mu_scale = median_eta
         # f_eff correction: restore the per-sub-step mean (feff_arr is
         # all-1.0 when the correction is off -> bit-identical to before).
         mu_scale *= feff_arr[i]
@@ -713,7 +771,7 @@ def _fused_branch_b_parallel(
             m_new = 1e15
         M_BHs[i] = m_new
 
-        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi
+        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi   # eps_last includes the ADAF factor
         if lbol > 1e20:
             lbol = 1e20
         L_bols[i] = lbol
@@ -743,6 +801,7 @@ def _fused_branch_b_1d_serial(
     z_min, z_inv_step, z_max_idx,
     L_bols, growth_max,
     feff_arr,                 # float64[N]: madau f_eff per halo (1.0 = correction off)
+    adaf_eta_crit,            # float64: ADAF critical eta (0.0 = off)
 ):
     """Branch B-1D kernel — serial (nogil), used by joblib threading workers.
 
@@ -769,10 +828,16 @@ def _fused_branch_b_1d_serial(
                 eps_last = 0.0
             if eps_last > 0.999:
                 eps_last = 0.999
+            if adaf_eta_crit > 0.0 and eta_last < adaf_eta_crit:
+                eps_last *= eta_last / adaf_eta_crit    # ADAF: eps falls linearly below eta_crit
             eff_eta_last = eta_last * (1.0 - eps_last) * inv_1_minus_rad_eff
         else:
-            eps_last = rad_eff
-            eff_eta_last = eta_last
+            if adaf_eta_crit > 0.0 and eta_last < adaf_eta_crit:
+                eps_last = rad_eff * eta_last / adaf_eta_crit
+                eff_eta_last = eta_last * (1.0 - eps_last) * inv_1_minus_rad_eff
+            else:
+                eps_last = rad_eff
+                eff_eta_last = eta_last
 
         growth = eff_eta_last * growth_const
 
@@ -787,9 +852,15 @@ def _fused_branch_b_1d_serial(
                 eps_med = 0.0
             if eps_med > 0.999:
                 eps_med = 0.999
+            if adaf_eta_crit > 0.0 and median_eta < adaf_eta_crit:
+                eps_med *= median_eta / adaf_eta_crit   # ADAF at the median; f_eff restores the mean
             mu_scale = median_eta * (1.0 - eps_med) * inv_1_minus_rad_eff
         else:
-            mu_scale = np.exp(mu_i * LN10)
+            median_eta = np.exp(mu_i * LN10)
+            if adaf_eta_crit > 0.0 and median_eta < adaf_eta_crit:
+                mu_scale = median_eta * (1.0 - rad_eff * median_eta / adaf_eta_crit) * inv_1_minus_rad_eff
+            else:
+                mu_scale = median_eta
         # f_eff correction: restore the per-sub-step mean (feff_arr is
         # all-1.0 when the correction is off -> bit-identical to before).
         mu_scale *= feff_arr[i]
@@ -825,7 +896,7 @@ def _fused_branch_b_1d_serial(
             m_new = 1e15
         M_BHs[i] = m_new
 
-        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi
+        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi   # eps_last includes the ADAF factor
         if lbol > 1e20:
             lbol = 1e20
         L_bols[i] = lbol
@@ -842,6 +913,7 @@ def _fused_branch_b_1d_parallel(
     z_min, z_inv_step, z_max_idx,
     L_bols, growth_max,
     feff_arr,                 # float64[N]: madau f_eff per halo (1.0 = correction off)
+    adaf_eta_crit,            # float64: ADAF critical eta (0.0 = off)
 ):
     """Branch B-1D kernel — parallel (prange), used in single-process mode.
 
@@ -864,10 +936,16 @@ def _fused_branch_b_1d_parallel(
                 eps_last = 0.0
             if eps_last > 0.999:
                 eps_last = 0.999
+            if adaf_eta_crit > 0.0 and eta_last < adaf_eta_crit:
+                eps_last *= eta_last / adaf_eta_crit    # ADAF: eps falls linearly below eta_crit
             eff_eta_last = eta_last * (1.0 - eps_last) * inv_1_minus_rad_eff
         else:
-            eps_last = rad_eff
-            eff_eta_last = eta_last
+            if adaf_eta_crit > 0.0 and eta_last < adaf_eta_crit:
+                eps_last = rad_eff * eta_last / adaf_eta_crit
+                eff_eta_last = eta_last * (1.0 - eps_last) * inv_1_minus_rad_eff
+            else:
+                eps_last = rad_eff
+                eff_eta_last = eta_last
 
         growth = eff_eta_last * growth_const
 
@@ -881,9 +959,15 @@ def _fused_branch_b_1d_parallel(
                 eps_med = 0.0
             if eps_med > 0.999:
                 eps_med = 0.999
+            if adaf_eta_crit > 0.0 and median_eta < adaf_eta_crit:
+                eps_med *= median_eta / adaf_eta_crit   # ADAF at the median; f_eff restores the mean
             mu_scale = median_eta * (1.0 - eps_med) * inv_1_minus_rad_eff
         else:
-            mu_scale = np.exp(mu_i * LN10)
+            median_eta = np.exp(mu_i * LN10)
+            if adaf_eta_crit > 0.0 and median_eta < adaf_eta_crit:
+                mu_scale = median_eta * (1.0 - rad_eff * median_eta / adaf_eta_crit) * inv_1_minus_rad_eff
+            else:
+                mu_scale = median_eta
         # f_eff correction: restore the per-sub-step mean (feff_arr is
         # all-1.0 when the correction is off -> bit-identical to before).
         mu_scale *= feff_arr[i]
@@ -917,7 +1001,7 @@ def _fused_branch_b_1d_parallel(
             m_new = 1e15
         M_BHs[i] = m_new
 
-        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi
+        lbol = m_new * eta_last * (eps_last / rad_eff) * factor_csi   # eps_last includes the ADAF factor
         if lbol > 1e20:
             lbol = 1e20
         L_bols[i] = lbol
@@ -945,7 +1029,7 @@ def _warmup_serial_kernels():
     _fused_branch_a_serial(
         _d1, _d, _d, _d,
         1.0, 0.1, 1.0 / 0.9, 1e4,
-        False, 1.0, 1.0, 1.0, _out, 50.0)
+        False, 1.0, 1.0, 1.0, _out, 50.0, 0.0)
     _fused_branch_b_serial(
         _d, _df, _d,
         _d, _d, _d,
@@ -954,7 +1038,7 @@ def _warmup_serial_kernels():
         _plane, _plane, 0.5,
         0.0, 1.0, 0, 0.0, 1.0, 0,
         _grid, _grid, 0.0,
-        _out, 50.0, _feff)
+        _out, 50.0, _feff, 0.0)
     _fused_branch_b_1d_serial(
         _d, _df,
         _d, 0.5,
@@ -962,7 +1046,7 @@ def _warmup_serial_kernels():
         1.0, 0.1, 1.0 / 0.9, 1e4,
         False, 1.0, 1.0, 1.0,
         _grid, 0.0, 1.0, 0,
-        _out, 50.0, _feff)
+        _out, 50.0, _feff, 0.0)
     print(f"  Fused kernels JIT-compiled in {time.time() - t0:.2f}s")
 
 _warmup_serial_kernels()
@@ -1046,6 +1130,43 @@ def _preinterp_sigma_row(plane_low, plane_high, n_w, sigma_fixed, td):
 #   5. Branch/kernel selection and dispatch
 #   6. Optional joblib parallelization (slice-view, no array_split)
 
+
+# ======================================================================
+# ADAF "wind" mass budget (adaf_mass_budget="wind", 2026-10-24)
+# ======================================================================
+# The ADAF regime dims only the LIGHT: the energy not radiated below eta_crit
+# leaves in a wind instead of being advected into the BH, so the mass growth is
+# the no-ADAF one, (1 - eps(eta)) per sub-step. evolve_BHs_fast therefore runs the
+# kernels (and the f_eff lookup) with ADAF OFF -- masses come out exactly as in a
+# no-ADAF call -- and then scales each L_bol by min(1, eta/eta_crit), eta being
+# the final sub-step's draw. It is rebuilt here from the SAME standard normal the
+# kernel used (Branch A: Z[:, -1]; B: z_last; C: Z_lbol) with the same float64
+# arithmetic, so the factor is the one the consistent-budget kernels apply.
+def _adaf_wind_light_arr_impl(L_bols, mus, sigmas, z, adaf_eta_crit):
+    LN10 = 2.302585092994046
+    for i in prange(L_bols.shape[0]):
+        eta = np.exp((float(mus[i]) + float(sigmas[i]) * float(z[i])) * LN10)
+        if eta < adaf_eta_crit:
+            L_bols[i] *= eta / adaf_eta_crit
+
+
+def _adaf_wind_light_scalar_impl(L_bols, mus, sigma, z, adaf_eta_crit):
+    LN10 = 2.302585092994046
+    sig = float(sigma)
+    for i in prange(L_bols.shape[0]):
+        eta = np.exp((float(mus[i]) + sig * float(z[i])) * LN10)
+        if eta < adaf_eta_crit:
+            L_bols[i] *= eta / adaf_eta_crit
+
+
+_adaf_wind_light_arr_parallel = njit(parallel=True)(_adaf_wind_light_arr_impl)
+_adaf_wind_light_arr_serial = njit(nogil=True)(_adaf_wind_light_arr_impl)
+_adaf_wind_light_scalar_parallel = njit(parallel=True)(_adaf_wind_light_scalar_impl)
+_adaf_wind_light_scalar_serial = njit(nogil=True)(_adaf_wind_light_scalar_impl)
+
+ADAF_MASS_BUDGETS = ("consistent", "wind")
+
+
 def evolve_BHs_fast(
     transfer_function, M_BHs, delta_t, erdf,
     rad_efficiency=0.1, n_steps=100,
@@ -1057,7 +1178,8 @@ def evolve_BHs_fast(
     # approximation a caller opts INTO, never inherits.
     use_parallel_kernel=False, fw_p_threshold=0.0,
     print_info=False, L_bols_out=None, rng_buffers=None,
-    growth_max=50.0, madau_feff_correction=None,
+    growth_max=50.0, madau_feff_correction=None, adaf_eta_crit=0.0,
+    adaf_mass_budget="consistent",
 ):
     """Evolve BH masses over one snapshot interval. M_BHs modified in-place.
 
@@ -1094,6 +1216,21 @@ def evolve_BHs_fast(
         approx). Only affects B-2D path.
     L_bols_out : ndarray (float64) or None
         Pre-allocated buffer for luminosity output. If None, allocated here.
+    adaf_eta_crit : float
+        Radiatively inefficient (ADAF) luminosity regime, Habouzit+22 Sec. 2.2
+        after Churazov+05: for eta < adaf_eta_crit the luminosity is scaled by
+        eta / adaf_eta_crit (so L/L_Edd ~ eta^2/eta_crit there) AND the mass budget
+        uses the same eps_eff = eps * eta/eta_crit, i.e. (1 - eps_eff) per sub-step
+        (consistent budget; the transfer-table path restores the mean through the
+        ADAF-aware f_eff grid). eta >= eta_crit is untouched. 0.0 (default) = off,
+        bit-identical to the pre-2026-10-13 engine. Habouzit+22 use 0.1. Env:
+        BAQARO_ADAF_ETA_CRIT (parsed by sim_config.adaf_eta_crit_from_env).
+    adaf_mass_budget : {"consistent", "wind"}
+        Where the energy not radiated below eta_crit goes. "consistent" (default):
+        advected into the BH, eps_eff in the mass budget as described above.
+        "wind": carried away by an outflow, so the mass growth is the no-ADAF one
+        (masses bit-identical to adaf_eta_crit=0) and only L_bol is scaled by
+        min(1, eta/eta_crit). Env: BAQARO_ADAF_MASS_BUDGET.
     rng_buffers : dict or None
         Pre-allocated RNG buffers. Keys: 'z_last' (float32), 'u' (float64),
         'z_approx' (float32). Sliced to size, filled via RNG ``out=`` param.
@@ -1108,6 +1245,16 @@ def evolve_BHs_fast(
     """
     if rad_efficiency_model not in ("constant", "madau+"):
         raise ValueError(f"Unknown rad_efficiency_model: {rad_efficiency_model}")
+    adaf = float(adaf_eta_crit)
+    if not np.isfinite(adaf) or adaf < 0.0:
+        raise ValueError(f"adaf_eta_crit must be a finite number >= 0 (0 = off), got {adaf_eta_crit!r}")
+    if adaf_mass_budget not in ADAF_MASS_BUDGETS:
+        raise ValueError(f"adaf_mass_budget must be one of {ADAF_MASS_BUDGETS}, got {adaf_mass_budget!r}")
+    # "wind": everything below runs with ADAF off (kernels and f_eff), and the light
+    # alone is scaled after the kernel (see _adaf_wind_light_*).
+    adaf_wind_light = adaf if (adaf_mass_budget == "wind" and adaf > 0.0) else 0.0
+    if adaf_wind_light > 0.0:
+        adaf = 0.0
 
     if log_halo_rates_array is not None and len(log_halo_rates_array) != len(M_BHs):
         raise ValueError("log_halo_rates_array length must match M_BHs length")
@@ -1140,15 +1287,17 @@ def evolve_BHs_fast(
     # Resolve the toggle: explicit arg wins, else the BAQARO_MADAU_FEFF_CORRECTION
     # env default. Only meaningful under madau+ (f_eff == 1 for constant eps).
     feff_on = _MADAU_FEFF_ENV if madau_feff_correction is None else bool(madau_feff_correction)
-    if feff_on and use_madau:
-        feff_arr = feff_per_halo(mus, sigma_fixed if sigma_is_fixed else sigmas, re)
+    if feff_on and (use_madau or adaf > 0.0):
+        feff_arr = feff_per_halo(mus, sigma_fixed if sigma_is_fixed else sigmas, re,
+                                 model=rad_efficiency_model, adaf_eta_crit=adaf)
     else:
         feff_arr = np.ones(size, dtype=np.float64)
 
     if print_info:
         print(f"[bh_accretion_fast] n_steps={n_steps}, size={size}, "
               f"fw={fw_p_threshold}, model={rad_efficiency_model}, "
-              f"sigma_fixed={sigma_is_fixed}, madau_feff={feff_on and use_madau}")
+              f"sigma_fixed={sigma_is_fixed}, feff={feff_on and (use_madau or adaf > 0.0)}, "
+              f"adaf_eta_crit={adaf}, adaf_wind_light={adaf_wind_light}")
 
     time_here = time.time()
 
@@ -1205,7 +1354,7 @@ def evolve_BHs_fast(
                     Z_lbol[s:e], mus[s:e], sigmas_arr[s:e], feff_arr[s:e], M_BHs[s:e],
                     growth_const_total, re, inv_1_minus_re, _FACTOR_CSI,
                     use_madau, _MA, _MB, _MC,
-                    L_bols[s:e], growth_max, _use_arith_mean)
+                    L_bols[s:e], growth_max, _use_arith_mean, adaf)
 
             Parallel(n_jobs=num_workers, backend=backend)(
                 delayed(_worker_c)(w) for w in range(num_workers))
@@ -1215,7 +1364,7 @@ def evolve_BHs_fast(
             kernel(Z_lbol, mus, sigmas_arr, feff_arr, M_BHs,
                    growth_const_total, re, inv_1_minus_re, _FACTOR_CSI,
                    use_madau, _MA, _MB, _MC,
-                   L_bols, growth_max, _use_arith_mean)
+                   L_bols, growth_max, _use_arith_mean, adaf)
 
         if print_info:
             print(f"  [C] rng={dt_rng:.4f}s, total={time.time() - time_here:.4f}s")
@@ -1258,7 +1407,7 @@ def evolve_BHs_fast(
                     Z[s:e], mus[s:e], sigmas_arr[s:e], M_BHs[s:e],
                     gc, re, inv_1_minus_re, _FACTOR_CSI,
                     use_madau, _MA, _MB, _MC,
-                    L_bols[s:e], growth_max)
+                    L_bols[s:e], growth_max, adaf)
 
             Parallel(n_jobs=num_workers, backend=backend)(
                 delayed(_worker_a)(w) for w in range(num_workers))
@@ -1268,7 +1417,7 @@ def evolve_BHs_fast(
             kernel(Z, mus, sigmas_arr, M_BHs,
                    gc, re, inv_1_minus_re, _FACTOR_CSI,
                    use_madau, _MA, _MB, _MC,
-                   L_bols, growth_max)
+                   L_bols, growth_max, adaf)
 
         if print_info:
             print(f"  [A] rng={dt_rng:.4f}s, total={time.time() - time_here:.4f}s")
@@ -1349,7 +1498,7 @@ def evolve_BHs_fast(
                         use_madau, _MA, _MB, _MC,
                         preinterp_row,
                         td['z_min'], td['z_inv_step'], z_max_idx,
-                        L_bols[s:e], growth_max, feff_arr[s:e])
+                        L_bols[s:e], growth_max, feff_arr[s:e], adaf)
 
                 t_kern = time.time()
                 Parallel(n_jobs=num_workers, backend=backend)(
@@ -1366,7 +1515,7 @@ def evolve_BHs_fast(
                        use_madau, _MA, _MB, _MC,
                        preinterp_row,
                        td['z_min'], td['z_inv_step'], z_max_idx,
-                       L_bols, growth_max, feff_arr)
+                       L_bols, growth_max, feff_arr, adaf)
                 dt_kern = time.time() - t_kern
 
             if print_info:
@@ -1425,7 +1574,7 @@ def evolve_BHs_fast(
                         td['s_min'], td['s_inv_step'], s_max_idx,
                         td['z_min'], td['z_inv_step'], z_max_idx,
                         mu_S_grid, sigma_S_grid, fw_z_thresh,
-                        L_bols[s:e], growth_max, feff_arr[s:e])
+                        L_bols[s:e], growth_max, feff_arr[s:e], adaf)
 
                 t_kern = time.time()
                 Parallel(n_jobs=num_workers, backend=backend)(
@@ -1443,13 +1592,31 @@ def evolve_BHs_fast(
                        td['s_min'], td['s_inv_step'], s_max_idx,
                        td['z_min'], td['z_inv_step'], z_max_idx,
                        mu_S_grid, sigma_S_grid, fw_z_thresh,
-                       L_bols, growth_max, feff_arr)
+                       L_bols, growth_max, feff_arr, adaf)
                 dt_kern = time.time() - t_kern
 
             if print_info:
                 print(f"  [B-2D] fw={fw_p_threshold}, n_sigmas={len(sigmas)}, "
                       f"rng={dt_rng:.4f}s, fw_setup={dt_fw:.4f}s, "
                       f"kernel={dt_kern:.4f}s, total={time.time() - time_here:.4f}s")
+
+    if adaf_wind_light > 0.0:
+        # ADAF "wind" budget: the masses above are the no-ADAF ones; dim the light of
+        # the final sub-step with the normal the kernel drew for it.
+        if n_steps == 0:
+            z_l, sig_l = Z_lbol, sigmas_arr
+        elif n_steps < 6 or transfer_function is None:
+            z_l, sig_l = Z[:, n_steps - 1], sigmas_arr
+        else:
+            z_l, sig_l = z_last, (sigma_fixed if sigma_is_fixed else sigmas)
+        if np.ndim(sig_l) == 0:
+            k = (_adaf_wind_light_scalar_parallel if use_parallel_kernel
+                 else _adaf_wind_light_scalar_serial)
+            k(L_bols, mus, float(sig_l), z_l, adaf_wind_light)
+        else:
+            k = (_adaf_wind_light_arr_parallel if use_parallel_kernel
+                 else _adaf_wind_light_arr_serial)
+            k(L_bols, mus, sig_l, z_l, adaf_wind_light)
 
     if print_info:
         print(f"TIME TO EVOLVE BHs: {time.time() - time_here:.2f}s")

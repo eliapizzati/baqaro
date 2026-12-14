@@ -94,13 +94,14 @@ from baqaro.utils.my_dir import get_output_path
 #   BAQARO_LIKELIHOODS=qlf,cerdf      # both
 #   BAQARO_LIKELIHOODS=qlf,cerdf,corr # full joint
 # Useful when not all emulators are trained yet.
-# Default: the adopted fiducial (`qcc_ck22final_v1`) is the joint
+# Default: the adopted fiducial (`qcclfz7_adaf003_K22_v1`) is the joint
 # qlf+cerdf+corr fit. Override per run with BAQARO_LIKELIHOODS=qlf,corr etc.
 _LIKELIHOOD_DEFAULT = {"qlf": True, "cerdf": True, "corr": True}
 _likelihoods_env = os.environ.get("BAQARO_LIKELIHOODS", "").strip()
 if _likelihoods_env:
     _enabled = {k.strip() for k in _likelihoods_env.split(",") if k.strip()}
-    LIKELIHOOD_FLAGS = {k: (k in _enabled) for k in ("qlf", "cerdf", "corr")}
+    _LIKELIHOOD_KEYS = ("qlf", "cerdf", "corr")
+    LIKELIHOOD_FLAGS = {k: (k in _enabled) for k in _LIKELIHOOD_KEYS}
 else:
     LIKELIHOOD_FLAGS = _LIKELIHOOD_DEFAULT
 
@@ -120,7 +121,7 @@ QLF_LIKELIHOOD_MODE = "poisson"
 #                   Production default.
 # Override with BAQARO_CERDF_MODE=per_object (see the per-object knobs
 # BAQARO_CERDF_TEMP / _SCATTER_DEX / _OUTLIER_FRAC below).
-# Default: the adopted fiducial (`qcc_ck22final_v1`) uses the UNBINNED
+# Default: the adopted fiducial (`qcclfz7_adaf003_K22_v1`) uses the UNBINNED
 # (per-object) cERDF. Override with BAQARO_CERDF_MODE=binned for the binned estimator.
 CERDF_LIKELIHOOD_MODE = (os.environ.get("BAQARO_CERDF_MODE", "per_object").strip()
                          or "per_object")
@@ -287,7 +288,7 @@ from baqaro.utils.sim_config import FIDUCIAL_NOTES_EMULATION
 notes_file_emulation = os.environ.get("BAQARO_NOTES_FILE_EMULATION") or FIDUCIAL_NOTES_EMULATION
 min_snap = 0
 erdf_model = "log_normal_evol_halo_mass"  # 3 ERDF params: log_eta_mean_0, log_eta_mean_evol, std_0
-from baqaro.utils.sim_config import boxsize, N_particles_per_side, simulation_name, max_snap, fold_subhalo_mass, merger_delay_mode
+from baqaro.utils.sim_config import boxsize, N_particles_per_side, max_snap
 
 # Canonical filename stem used to locate emulator pickle files on disk.
 
@@ -303,30 +304,24 @@ else:
     from baqaro.core_functions.tree_subsample import resolve_subset_tag
     subset_tag = resolve_subset_tag(max_snap)
 
-name_file = "{}_erdf_{}_maxsnap_{}".format(simulation_name, erdf_model, max_snap)
-if fold_subhalo_mass:
-    name_file += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file += "_{}".format(merger_delay_mode)
-if notes_file_emulation is not None:
-    name_file += "_{}".format(notes_file_emulation)
-if subset_tag:
-    name_file += "_sub_{}".format(subset_tag)
-# Growth-cap + madau-f_eff tokens (after _sub_, matching main_training /
-# main_emulation). Required so DE/MCMC locate the _g{cap}/_feffcorr emulators
-# and write chains under a distinct name.
-from baqaro.utils.sim_config import growth_feff_suffix
-name_file += growth_feff_suffix()
+# The emulators' (and so the chains') name: the training run's identity with the
+# emulation notes token, no bestfit, `_g{cap}[_feffcorr][_adaf..]` after `_sub_`
+# (the one grammar: utils.run_identity.RunIdentity). Required so DE/MCMC locate the
+# capped/_feffcorr emulators and write chains under a distinct name.
+from baqaro.utils.run_identity import RunIdentity
+run_identity = RunIdentity.from_env(bestfit_default=None, notes_file=notes_file_emulation or "",
+                                    subset_tag=subset_tag or "")
+name_file = run_identity.name_file
 # --- QLF-specific ---
 # Redshifts to exclude from the QLF likelihood.  Matching uses a 0.1 dex
 # tolerance because emulator redshifts (from simulation snapshots, e.g. 7.26)
 # do not coincide exactly with round observational redshift labels (e.g. 7.0).
-mask_redshifts_qlf = [7.0]
-# Env override: BAQARO_QLF_INCLUDE_Z7=1 unmasks z=7.0 so the Matsuoka+2023 z~7
-# data point (in qlf_obs_data.py) is included in the QLF likelihood.
-# Requires the z=7 block in qlf_obs_data.py to be uncommented (it is).
-if os.environ.get("BAQARO_QLF_INCLUDE_Z7", "0") == "1":
-    mask_redshifts_qlf = [z for z in mask_redshifts_qlf if z != 7.0]
+# z=7 (Matsuoka+23 at +0.9 dex, qlf_obs_data.py) is IN the fit by default since the
+# 2026-10-25 flip (fiducial.QLF_INCLUDE_Z7_DEFAULT); BAQARO_QLF_INCLUDE_Z7=0 masks it
+# again (the pre-flip likelihood), =1 forces it in.
+from baqaro.utils.fiducial import QLF_INCLUDE_Z7_DEFAULT as _Z7_DEFAULT
+_z7_in = os.environ.get("BAQARO_QLF_INCLUDE_Z7", "1" if _Z7_DEFAULT else "0") == "1"
+mask_redshifts_qlf = [] if _z7_in else [7.0]
 
 # --- CERDF-specific ---
 # Only QSOs with log10(L_bol / [erg/s]) in this range are included.
@@ -356,7 +351,7 @@ emulator_flags = {
     "qhmf": LIKELIHOOD_FLAGS["corr"],
 }
 
-emulators = load_emulators(path_out, name_file, emulator_flags)
+emulators = load_emulators(path_out, run_identity, emulator_flags)   # bounded names (2026-11-19)
 
 # Optional Savitzky-Golay denoising of the QLF emulator OUTPUT (mode "1b"
 # — tunable per-run, no retraining). Targets the subsample bright-end shot
@@ -381,9 +376,15 @@ for emu_name, emu in emulators.items():
 # All emulators share the same parameter space (same training set), so we
 # extract names / ranges from whichever one loaded successfully.
 _ref_emulator = next(e for e in emulators.values() if e is not None)
-param_names = _ref_emulator.param_names
+param_names = list(_ref_emulator.param_names)
 param_ranges = [list(r) for r in _ref_emulator.param_ranges]  # mutable copy for prior overrides
 ndim = len(param_names)
+n_qso = ndim   # the QSO emulators' parameters, always the leading ones of the sampled vector
+
+
+def _qso_params(x):
+    """The QSO emulators' part of a parameter vector (or of a batch of them, last axis)."""
+    return np.asarray(x)[..., :n_qso]
 
 # Inference-time prior-bound overrides via env vars: BAQARO_PRIOR_<NAME>_LO /
 # BAQARO_PRIOR_<NAME>_HI (NAME = upper-cased param name, e.g.
@@ -921,6 +922,7 @@ if LIKELIHOOD_FLAGS["corr"]:
     }
 
 
+
 # ==========================================================================
 # 3. BUILD COMBINED LOG-PROBABILITY (VECTORIZED)
 # ==========================================================================
@@ -953,7 +955,7 @@ def _scalar_log_probability(params):
 
     ll_total = 0.0
     for comp in components.values():
-        ll_i = comp["log_prob_func"](params, *comp["args"])[0]
+        ll_i = comp["log_prob_func"](params[:comp.get("n_par", len(params))], *comp["args"])[0]
         if not np.isfinite(ll_i):
             return -np.inf, -np.inf
         ll_total += ll_i / comp["weight"]
@@ -1012,6 +1014,7 @@ if "corr" in components:
     })
 
 
+
 def log_probability_vectorized(all_params):
     """
     Vectorized log-probability for emcee's vectorize=True mode.
@@ -1057,7 +1060,7 @@ def log_probability_vectorized(all_params):
 
         # BATCH emulator call: predict for ALL valid walkers at once
         # Shape: (n_valid, n_z, n_bins) or (n_valid, n_z, n_L, n_bins)
-        batch_predictions = emulator.predict_mean_only(valid_params)
+        batch_predictions = emulator.predict_mean_only(valid_params[:, :vc.get("n_par", valid_params.shape[1])])
 
         # Post-prediction: loop over walkers (cheap part)
         for j in range(len(valid_indices)):
@@ -1090,7 +1093,7 @@ def diagnose_walker(params):
     """Print per-component likelihood for a single parameter vector."""
     params = np.atleast_2d(params)
     for vc in _vec_components:
-        pred = vc["emulator"].predict_mean_only(params)
+        pred = vc["emulator"].predict_mean_only(params[:, :vc.get("n_par", params.shape[1])])
         pred_0 = pred[0]
         has_nan = not np.all(np.isfinite(pred_0))
         if has_nan:
@@ -1132,9 +1135,9 @@ if _test_x0 is not None:
     # 4. Per-emulator prediction diff (alpha vs no-alpha)
     for emu_name, emu in emulators.items():
         if emu is not None:
-            pred_no_alpha = emu.predict_mean_only(np.atleast_2d(_test_x0))[0]
+            pred_no_alpha = emu.predict_mean_only(np.atleast_2d(_qso_params(_test_x0)))[0]
             emu._alpha_vectors = _saved_alpha[emu_name]
-            pred_alpha = emu.predict_mean_only(np.atleast_2d(_test_x0))[0]
+            pred_alpha = emu.predict_mean_only(np.atleast_2d(_qso_params(_test_x0)))[0]
             diff = np.max(np.abs(pred_alpha - pred_no_alpha))
             print(f"  {emu_name} pred diff (alpha vs no-alpha): {diff:.2e}")
 
@@ -1156,6 +1159,26 @@ chi2_func = lambda x: -2.0 * log_probability(x, *mcmc_args)[0]
 
 n_restarts = CONFIG_MCMC["n_opt_restarts"]
 opt_popsize = CONFIG_MCMC["opt_popsize"]
+# --- Output file naming ---
+# Encode the active likelihood combination in the filename so that runs
+# with different component sets produce distinct files (e.g. "qlf+cerdf").
+mcmc_dir = path_out / "mcmc"
+mcmc_dir.mkdir(parents=True, exist_ok=True)
+active_names = "+".join(k for k, v in LIKELIHOOD_FLAGS.items() if v)
+# Bounded name (utils/run_identity.py, 2026-11-19): the historical full name when it fits in 240 bytes, else a
+# compacted name + hash (recorded in run_name_index/); an existing pre-rule chain of this identity is resolved.
+backend_path = Path(run_identity.mcmc_file(path_out, active_names, CONFIG_MCMC["mcmc_filename_notes"]))
+mcmc_filename = backend_path.name[:-len(".h5")]
+# Only a run that will write a chain needs the name: optimize_only (the default) opens no backend.
+if not CONFIG_MCMC["optimize_only"]:
+    run_identity.register(path_out, str(backend_path))      # no-op unless the name is compacted
+    # the overwrite refusal below, brought forward so that it costs seconds, not the DE (review 2026-11-19);
+    # the full check (with the step count) still runs before the backend is reset
+    if backend_path.exists() and os.environ.get("BAQARO_MCMC_OVERWRITE", "0").strip().lower() not in (
+            "1", "true", "yes", "on"):
+        raise SystemExit(f"REFUSING to overwrite an existing chain: {backend_path}\n"
+                         "  tag this run differently (BAQARO_MCMC_NOTES=<tag>) or set BAQARO_MCMC_OVERWRITE=1.")
+
 opt_maxiter = CONFIG_MCMC["opt_maxiter"]
 
 best_result = None
@@ -1274,7 +1297,7 @@ for name, val in zip(param_names, result_opt.x):
 # Only printed for multi-component runs where relative contributions matter.
 if n_components > 1:
     for cname, comp in components.items():
-        ll_i = comp["log_prob_func"](result_opt.x, *comp["args"])[0]
+        ll_i = comp["log_prob_func"](result_opt.x[:comp.get("n_par", len(result_opt.x))], *comp["args"])[0]
         print(f"  chi2_{cname} = {-2*ll_i:.2f}  (n_data={comp['n_data']}, weight={comp['weight']:.1f})")
 print("-" * 50)
 
@@ -1293,7 +1316,7 @@ if LIKELIHOOD_FLAGS["qlf"] and QLF_LIKELIHOOD_MODE == "poisson":
     print("=" * 70)
 
     _qlf_emul = emulators["qlf"]
-    _log_qlf_best = _qlf_emul.predict_mean_only(np.atleast_2d(result_opt.x))[0]
+    _log_qlf_best = _qlf_emul.predict_mean_only(np.atleast_2d(_qso_params(result_opt.x)))[0]
     _log_bins = qlf_cfg["log_bins"]
     _emul_z = _qlf_emul.axis_data["redshift"]
 
@@ -1373,7 +1396,7 @@ if LIKELIHOOD_FLAGS["cerdf"] and CERDF_LIKELIHOOD_MODE == "binned":
     print("BEST-FIT BINNED CERDF BREAKDOWN")
     print("=" * 70)
     likelihoods_and_priors.log_likelihood_cerdf_binned(
-        result_opt.x, emulators["cerdf"], cerdf_cfg, verbose=True)
+        _qso_params(result_opt.x), emulators["cerdf"], cerdf_cfg, verbose=True)
     print("=" * 70 + "\n")
 
 if LIKELIHOOD_FLAGS["corr"]:
@@ -1381,7 +1404,7 @@ if LIKELIHOOD_FLAGS["corr"]:
     print("BEST-FIT CORRELATION BREAKDOWN")
     print("=" * 70)
     likelihoods_and_priors.log_likelihood_corr(
-        result_opt.x, datas_corr, emulators["qhmf"], precomputed_corr,
+        _qso_params(result_opt.x), datas_corr, emulators["qhmf"], precomputed_corr,
         verbose=True)
     print("=" * 70 + "\n")
 
@@ -1397,16 +1420,7 @@ if CONFIG_MCMC["optimize_only"]:
 
 print("\n--- Setting up MCMC ---")
 
-# --- Output file naming ---
-# Encode the active likelihood combination in the filename so that runs
-# with different component sets produce distinct files (e.g. "qlf+cerdf").
-mcmc_dir = path_out / "mcmc"
-mcmc_dir.mkdir(parents=True, exist_ok=True)
-active_names = "+".join(k for k, v in LIKELIHOOD_FLAGS.items() if v)
-mcmc_filename = f"mcmc_{name_file}_{active_names}"
-if CONFIG_MCMC["mcmc_filename_notes"] is not None:
-    mcmc_filename += f"_{CONFIG_MCMC['mcmc_filename_notes']}"
-backend_path = mcmc_dir / f"{mcmc_filename}.h5"
+# (output file naming: built before the optimizer, see "Output file naming" above it)
 
 nwalkers = CONFIG_MCMC["n_walkers"]
 nsteps = CONFIG_MCMC["n_steps"]

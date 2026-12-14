@@ -60,6 +60,7 @@ from qhtools.clustering.projected_correlation_functions import (
     get_projected_wp,
     get_volume_averaged_xi,
 )
+from baqaro.utils.likelihood_fixes import enabled as _likelihood_fix_enabled
 
 
 
@@ -149,7 +150,7 @@ def precompute_qlf_inputs(datas_qlf, qlf_emulator, penalty_limit=-8.5,
             penalty_limits.append(None)
             continue
 
-        max_data_L = np.max(data_qlf.x)
+        max_data_L = _brightest_bin_centre(data_qlf, data_qlf.x)
         # Penalty region starts 0.1 dex above the brightest observed data point,
         # i.e. in luminosity bins with no observational constraints.  The small
         # margin avoids penalising the last data bin itself.
@@ -284,6 +285,21 @@ def log_likelihood_qlf_from_prediction(log_qlf_emul, datas_qlf, qlf_cfg):
 # QLF LIKELIHOOD — POISSON/GAUSSIAN HYBRID  (Cash 1979)
 # ==============================================================================
 
+def _brightest_bin_centre(data_qlf, x_data):
+    """log L of the brightest QLF bin's CENTRE (anchor of the non-detection band).
+
+    ``x_data`` is the dataset's abscissa; with ``BAQARO_QLF_X_BARYCENTRE`` on it is
+    the inverse-variance barycentre, 0.06-0.12 dex faint of the centre, which would
+    otherwise drag this band along (review M5, 2026-10-25). Binned datasets carry
+    ``x_center``; raw ones fall back to ``max(x_data)``. Bit-identical to the old
+    ``np.max(x_data)`` whenever the barycentre switch is off.
+    """
+    centers = getattr(data_qlf, "x_center", None)
+    if centers is not None and len(centers) == len(x_data):
+        return float(np.max(centers))
+    return float(np.max(x_data))
+
+
 def precompute_qlf_inputs_poisson(datas_qlf, qlf_emulator, dlogL_data=0.5,
                                   N_threshold=20, weights=None,
                                   datas_qlf_stat=None,
@@ -377,6 +393,15 @@ def precompute_qlf_inputs_poisson(datas_qlf, qlf_emulator, dlogL_data=0.5,
               "rescaled to the brightest bin's TRUE width (strengthens the "
               "bright-end non-detection penalty). CHANGES the likelihood. "
               f"Boost capped at {_QLF_NONDET_MAX_BOOST:.0f}x.")
+    # Opt-in corrections (utils/likelihood_fixes.py), default OFF = bit-identical.
+    _nondet_from_edge = _likelihood_fix_enabled("BAQARO_QLF_NONDET_FROM_EDGE")
+    _continuous_nobs = _likelihood_fix_enabled("BAQARO_QLF_CONTINUOUS_NOBS")
+    if _nondet_from_edge:
+        print("[qlf-likelihood] BAQARO_QLF_NONDET_FROM_EDGE on: non-detection band "
+              "starts at the brightest bin's upper edge. CHANGES the likelihood.")
+    if _continuous_nobs:
+        print("[qlf-likelihood] BAQARO_QLF_CONTINUOUS_NOBS on: Poisson bins use the "
+              "continuous effective count. CHANGES the likelihood.")
     if datas_qlf_stat is None:
         datas_qlf_stat = datas_qlf
 
@@ -427,8 +452,13 @@ def precompute_qlf_inputs_poisson(datas_qlf, qlf_emulator, dlogL_data=0.5,
         # systematic degradation factor.  These are the counts fed to the
         # Poisson term: N*ln(lam) - lam - ln(N!).
         N_obs_degraded = Phi_linear * V_eff_degraded * dlogL_data
-        N_obs = np.round(N_obs_degraded).astype(int)
-        N_obs = np.maximum(N_obs, 0)
+        if _continuous_nobs:
+            # Continuous count: rounding moves the Cash optimum off the data
+            # (a perfect model has lam = N_obs_degraded exactly).
+            N_obs = np.maximum(N_obs_degraded, 0.0)
+        else:
+            N_obs = np.round(N_obs_degraded).astype(int)
+            N_obs = np.maximum(N_obs, 0)
 
         # Poisson for all low-count bins (no stat_dominates gate)
         is_poisson = N_eff < N_threshold
@@ -440,10 +470,32 @@ def precompute_qlf_inputs_poisson(datas_qlf, qlf_emulator, dlogL_data=0.5,
         # where none were seen).  nondet_max_dlogL caps how far beyond the
         # data this penalty reaches, because the emulator is unreliable at
         # extreme extrapolation.
-        max_data_L = np.max(x_data)
-        nondet_mask = log_bins > max_data_L + 0.1
-        if nondet_max_dlogL is not None:
-            nondet_mask &= log_bins <= max_data_L + nondet_max_dlogL
+        # The band is anchored on the brightest bin's CENTRE. With the QLF
+        # barycentre switch on (BAQARO_QLF_X_BARYCENTRE) ``x_data`` is the
+        # barycentre, 0.06-0.12 dex faint of the centre, so anchoring on
+        # max(x_data) would also move this band; ``x_center`` keeps the two
+        # switches independent and is bit-identical when the barycentre is off
+        # (review M5, 2026-10-25).
+        max_data_L = _brightest_bin_centre(data_qlf, x_data)
+        if _nondet_from_edge:
+            # Start at the brightest bin's UPPER EDGE (= the brightest data
+            # point), not 0.1 dex above its centre, which is still inside that
+            # detected bin. The far end stays nondet_max_dlogL above the centre.
+            centers = getattr(data_qlf, "x_center", None)
+            widths = getattr(data_qlf, "dlogL", None)
+            if centers is None or widths is None or len(centers) != len(x_data):
+                raise ValueError(
+                    "BAQARO_QLF_NONDET_FROM_EDGE needs a binned QLF dataset carrying "
+                    f"x_center and dlogL ({getattr(data_qlf, 'label', '?')!r} has none)")
+            i_top = int(np.argmax(centers))
+            top_center = float(centers[i_top])
+            nondet_mask = log_bins > top_center + 0.5 * float(widths[i_top])
+            if nondet_max_dlogL is not None:
+                nondet_mask &= log_bins <= top_center + nondet_max_dlogL
+        else:
+            nondet_mask = log_bins > max_data_L + 0.1
+            if nondet_max_dlogL is not None:
+                nondet_mask &= log_bins <= max_data_L + nondet_max_dlogL
 
         # Use V_eff from the brightest detected bin as a conservative
         # estimate for the non-detection bins (the survey volume was at
@@ -1546,6 +1598,28 @@ def precompute_corr_inputs(datas_corr, len_rbins=101, len_mbins=51):
             log_M_min=logM_min, log_M_max=logM_max,
         )
 
+        # BAQARO_CORR_CROSS_DATA_EDGES (opt-in, default OFF = bit-identical):
+        # volume-average the cross-correlation on the data's own r_p bins. The
+        # cached grid's bins are narrower and offset, and averaging on them
+        # then interpolating onto the data abscissae is not the data's
+        # bin average (1.02-1.08 of it on ASPIRE, coherent across the bins).
+        # The model abscissae become the geometric bin centres, which are the
+        # data's x, so get_chi2's interpolation is the identity.
+        if corr_type == "cross" and _likelihood_fix_enabled("BAQARO_CORR_CROSS_DATA_EDGES"):
+            if data_corr.xerrs is None:
+                raise ValueError(
+                    "BAQARO_CORR_CROSS_DATA_EDGES needs the dataset's bin edges "
+                    f"(xerrs), which {data_corr.label!r} does not carry")
+            x_d = np.asarray(data_corr.x, dtype=float)
+            lo = x_d - np.asarray(data_corr.xerrs[0], dtype=float)
+            hi = x_d + np.asarray(data_corr.xerrs[1], dtype=float)
+            if not np.allclose(lo[1:], hi[:-1]):
+                raise ValueError(f"{data_corr.label!r}: r_p bins are not contiguous; "
+                                 "BAQARO_CORR_CROSS_DATA_EDGES cannot use them as edges")
+            rpbins = np.concatenate([lo, hi[-1:]])
+            print(f"[corr-likelihood] BAQARO_CORR_CROSS_DATA_EDGES on: {data_corr.label} "
+                  f"averaged on its own {len(x_d)} r_p bins. CHANGES the likelihood.")
+
         precomputed_inputs.append({
             'log_m_axis': log_m_axis,
             'rbins': rbins,
@@ -1962,3 +2036,4 @@ def log_probability_corr(params, datas_corr, qhmf_emulator, precomputed_inputs):
 
     ll = log_likelihood_corr(params, datas_corr, qhmf_emulator, precomputed_inputs)
     return ll, 0.0
+

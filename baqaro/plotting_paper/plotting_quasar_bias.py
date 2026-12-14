@@ -39,12 +39,13 @@ from baqaro.clustering_direct.cache_provenance import (
     verify_cache, source_bestfit, provenance_dict,
 )
 # Pinned paper fiducial (imported FIRST so the BAQARO_* run identity is set before
-# we read it; switch it via BAQARO_PAPER_*). path_file + name_file identify the
+# we read it; switch it via BAQARO_PAPER_*). path_file + run_identity identify the
 # forward run the MODEL bias line is generated from.
 from baqaro.plotting_paper.fiducial_data import (
-    path_file, name_file, load_simulation_metadata, snapshot_index_for_redshift,
+    path_file, run_identity, load_simulation_metadata, snapshot_index_for_redshift,
 )
 from baqaro.plotting_paper import plot_config
+from baqaro.plotting_common.load_data_to_plot import jump_cut_token
 from baqaro.plotting_common.plot_config import save_fig, maybe_show
 
 # Paper default: the CLEAN version — model curves + obs only, no this-work direct
@@ -122,7 +123,8 @@ def _build_model_bias(out_path):
 
 
 # Per-run cache -> switching the fiducial picks/generates the matching file.
-_model_cache = os.path.join(outdir, f"quasar_bias_model_{name_file}.npz")
+# Named after the run's identity, bounded (utils/run_identity.py; unchanged whenever it fits).
+_model_cache = os.path.join(outdir, run_identity.derived_name("quasar_bias_model_", f"{jump_cut_token()}.npz"))
 if not os.path.exists(_model_cache):
     _build_model_bias(_model_cache)
 d = np.load(_model_cache, allow_pickle=True)

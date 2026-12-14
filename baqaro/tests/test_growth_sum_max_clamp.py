@@ -215,6 +215,7 @@ def test_growth_max_kernel_arg_is_respected_branch_a_kernel():
         0.001, 0.1, 1.0/0.9, 1e4,  # growth_const, rad_eff, inv_1_minus_eff, FACTOR_CSI
         False, 1.0, 1.0, 1.0,
         L_bols, 4.6,
+        0.0,   # adaf_eta_crit (0 = off; trailing kernel arg since 2026-10-13)
     )
     growth_factor = M_BHs / 1e6
     assert growth_factor.max() <= np.exp(4.6) * (1.0 + 1e-3), (

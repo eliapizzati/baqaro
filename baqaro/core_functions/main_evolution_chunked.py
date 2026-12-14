@@ -49,8 +49,13 @@ so switching to Option B (per-track-id counter-based) is a contained change.
 """
 
 import os
-# Set Numba thread count before any numba import (via bh_accretion_fast).
-os.environ.setdefault("NUMBA_NUM_THREADS", str(max(1, os.cpu_count() // 2)))
+# Set Numba thread count before any numba import (via bh_accretion_fast) -- but
+# ONLY when this file is the program. Importers (tests, concat_chunks, the
+# identity helpers) must not leave NUMBA_NUM_THREADS in the process env: numba
+# refuses a later change of the thread count, so an import in a pytest session
+# used to break every sampler test that followed it (2026-10-25).
+if __name__ == "__main__":
+    os.environ.setdefault("NUMBA_NUM_THREADS", str(max(1, os.cpu_count() // 2)))
 
 import time
 import numpy as np
@@ -63,6 +68,7 @@ from baqaro.core_functions.bh_accretion_fast import evolve_BHs_fast as evolve_BH
 from baqaro.core_functions.merger_catalog import MergerCatalogBuilder
 from baqaro.utils.sim_config import (
     env_bool, FIDUCIAL_GROWTH_SUM_MAX, FIDUCIAL_MADAU_FEFF_CORRECTION,
+    adaf_eta_crit_from_env, adaf_mass_budget_from_env, adaf_suffix, check_adaf_feff,
 )
 
 
@@ -96,10 +102,17 @@ def resolve_identity():
     """
     from baqaro.utils.sim_config import (
         max_snap, tdyn_fraction_default, fold_subhalo_mass, merger_delay_mode,
-        simulation_name,
+        simulation_name, halo_mass_def,
     )
     erdf_model = "log_normal_evol_halo_mass"
-    bestfit_name = os.environ.get("BAQARO_BESTFIT_NAME", None)
+    # Unset -> the fiducial, as the readers do; "" -> explicit none (2026-11-06; see main_evolution).
+    _bf_env = os.environ.get("BAQARO_BESTFIT_NAME")
+    if _bf_env is None:
+        from baqaro.utils.fiducial import BESTFIT_NAME as _fid_bf
+        bestfit_name = _fid_bf
+        print(f"BAQARO_BESTFIT_NAME unset -> the fiducial {bestfit_name!r} (BAQARO_BESTFIT_NAME='' for none)")
+    else:
+        bestfit_name = _bf_env or None
     registry_entry = None
     if bestfit_name:
         from baqaro.core_functions.bestfit_registry import BESTFIT_REGISTRY
@@ -120,55 +133,66 @@ def resolve_identity():
                        "1" if FIDUCIAL_MADAU_FEFF_CORRECTION else "0").strip().lower()
         not in ("0", "", "false", "no", "off")
     )
+    adaf_eta_crit = adaf_eta_crit_from_env()
+    adaf_mass_budget = adaf_mass_budget_from_env()
+    # consistent budget + f_eff OFF would bias the table/Branch-C mean growth (review M2).
+    check_adaf_feff(adaf_eta_crit, adaf_mass_budget, madau_feff_correction, producer='main_evolution_chunked run')
+    if registry_entry is not None:   # fitted-model vs env check (registry "model" field, 2026-10-25)
+        from baqaro.core_functions.bestfit_registry import check_model_matches_env
+        check_model_matches_env(bestfit_name, registry_entry, adaf_eta_crit=adaf_eta_crit,
+                                adaf_mass_budget=adaf_mass_budget, merger_delay_mode=merger_delay_mode,
+                                halo_mass_def=halo_mass_def, producer="main_evolution_chunked run")
     return {
         "simulation_name": simulation_name, "erdf_model": erdf_model,
         "max_snap": int(max_snap), "min_snap": 0,
         "fold_subhalo_mass": bool(fold_subhalo_mass), "merger_delay_mode": merger_delay_mode,
+        "halo_mass_def": halo_mass_def,
         "tdyn_fraction_default": float(tdyn_fraction_default),
         "nbound_threshold": 40, "halo_filtering_mode": "global",
         "notes_file": notes_file, "bestfit_name": bestfit_name,
         "nonaccreting_zero_rate": nonaccreting_zero_rate,
         "growth_sum_max": growth_sum_max, "madau_feff_correction": madau_feff_correction,
+        "adaf_eta_crit": adaf_eta_crit,                  # 0.0 = off; >0 -> `_adaf{eta}` token
+        "adaf_mass_budget": adaf_mass_budget,            # "consistent" | "wind" (-> `_adaf{eta}wind`)
         "subsample_root_snap": int(max_snap), "registry_entry": registry_entry,
     }
 
 
 def make_name_file(identity, chunk_id, n_chunks):
-    """Build ``name_file`` for one chunk (mirrors main_evolution.py's token chain,
-    with the multinode tag in the subset-tag slot). ``n_chunks == 1`` gives the
-    chunk-free combined name (what concat_chunks.py writes)."""
+    """``name_file`` for one chunk (mirrors main_evolution.py's token chain, with the
+    multinode tag in the subset-tag slot). ``n_chunks == 1`` gives the chunk-free
+    combined name (what concat_chunks.py writes)."""
+    return make_run_identity(identity, chunk_id, n_chunks).name_file
+
+
+def make_run_identity(identity, chunk_id, n_chunks):
+    """The :class:`~baqaro.utils.run_identity.RunIdentity` of one chunk (or of
+    the combined product, ``n_chunks == 1``); its ``*_file`` methods give the bounded paths."""
     from baqaro.core_functions.tree_subsample import make_multinode_partition_tag
     tag = make_multinode_partition_tag(
         root_snap=identity["subsample_root_snap"], chunk_id=chunk_id, n_chunks=n_chunks)
-    # NB: the historical `_6d` token ("6 free parameters") was dropped —
-    # it was constant in every name, never varied, and the emulator/chain names had
-    # already dropped it. All on-disk products were renamed to match.
-    nf = f"{identity['simulation_name']}_erdf_{identity['erdf_model']}_maxsnap_{identity['max_snap']}"
-    if identity["fold_subhalo_mass"]:
-        nf += "_foldmass"
-    if identity["merger_delay_mode"] != "instant_old":
-        nf += f"_{identity['merger_delay_mode']}"
-    if identity["notes_file"] is not None:
-        nf += f"_{identity['notes_file']}"
-    if identity["bestfit_name"]:
-        nf += f"_bestfit_{identity['bestfit_name']}"
-    # Use the standard ``_sub_<tag>`` slot (NOT a bare ``_<tag>``) so the
-    # combined dense bh_evolution file is a DROP-IN for the plotting loader,
-    # which always assembles ``..._sub_{BAQARO_SUBSET_TAG}...``. The multinode
-    # run is a (weight-1) union-subset, so ``_sub_`` is accurate. To load it:
-    # BAQARO_SUBSET_TAG=multinode_root{snap}_v3 (+ the usual notes/bestfit/g/feff).
-    nf += f"_sub_{tag}"
-    g = identity["growth_sum_max"]
-    if g != 50.0:
-        nf += f"_g{int(g)}" if float(g).is_integer() else f"_g{g:g}"
-    if identity["madau_feff_correction"]:
-        nf += "_feffcorr"
-    # Model-changing physics toggles — same token chain as
-    # main_evolution.py, read from the env at call time so a non-default toggle
+    # Same grammar as main_evolution.py, through utils.run_identity.RunIdentity.
+    # The multinode tag goes in the standard ``_sub_<tag>`` slot (NOT a bare
+    # ``_<tag>``) so the combined dense bh_evolution file is a DROP-IN for the
+    # plotting loader, which always assembles ``..._sub_{BAQARO_SUBSET_TAG}...``.
+    # The multinode run is a (weight-1) union-subset, so ``_sub_`` is accurate. To
+    # load it: BAQARO_SUBSET_TAG=multinode_root{snap}_v3 (+ the usual tokens).
+    # Physics toggles are read from the env at call time so a non-default toggle
     # never overwrites the fiducial chunked product.
+    from baqaro.utils.run_identity import RunIdentity
     from baqaro.utils.sim_config import physics_toggle_suffix
-    nf += physics_toggle_suffix()
-    return nf
+    ri = RunIdentity(
+        simulation_name=identity["simulation_name"], max_snap=identity["max_snap"],
+        erdf_model=identity["erdf_model"], fold_subhalo_mass=identity["fold_subhalo_mass"],
+        merger_delay_mode=identity["merger_delay_mode"],
+        halo_mass_def=identity.get("halo_mass_def", "lastmax"), notes_file=identity["notes_file"],
+        bestfit_name=identity["bestfit_name"], subset_tag=tag,
+        growth_sum_max=identity["growth_sum_max"],
+        madau_feff_correction=identity["madau_feff_correction"],
+        adaf_eta_crit=identity["adaf_eta_crit"], adaf_mass_budget=identity["adaf_mass_budget"],
+        physics_suffix=physics_toggle_suffix(),
+    )
+    return ri
 
 
 def output_paths(identity, chunk_id, n_chunks, path_out):
@@ -178,15 +202,20 @@ def output_paths(identity, chunk_id, n_chunks, path_out):
     writes. ``bh_evolution`` is the COMBINED, standard-schema per-halo file the
     recombiner (concat_chunks) emits — same layout as ``main_evolution.py`` so
     the plotting ``DataLoader`` reads it unchanged (n_chunks=1 → chunk-free name).
+
+    Bounded names (utils/run_identity.py, 2026-11-19): the four files and the log share one stem,
+    the historical full name when it fits, else a compacted name + hash; existing pre-rule files
+    are resolved. ``run_identity`` is the chunk's identity (``register`` / ``explain``).
     """
-    nf = make_name_file(identity, chunk_id, n_chunks)
-    d = os.path.join(path_out, "evolution")
+    ri = make_run_identity(identity, chunk_id, n_chunks)
     return {
-        "name_file": nf,
-        "stats": os.path.join(d, f"bh_evolution_stats_{nf}.hdf5"),
-        "catalog": os.path.join(d, f"bh_evolution_catalog_{nf}.hdf5"),
-        "merger": os.path.join(d, f"merger_catalog_{nf}.hdf5"),
-        "bh_evolution": os.path.join(d, f"bh_evolution_{nf}.hdf5"),
+        "name_file": ri.name_file,
+        "run_identity": ri,
+        "stats": ri.multinode_stats_file(path_out),
+        "catalog": ri.multinode_catalog_file(path_out),
+        "merger": ri.merger_catalog_file(path_out),
+        "bh_evolution": ri.forward_run_file(path_out),
+        "log": ri.multinode_log(path_out),
     }
 
 
@@ -229,6 +258,8 @@ def evolve_chunk(
     rad_efficiency_model,
     growth_sum_max,
     madau_feff_correction,
+    adaf_eta_crit=0.0,         # ADAF luminosity regime (Habouzit+22); 0 = off
+    adaf_mass_budget="consistent",   # "wind": mass growth as without ADAF, only L_bol dimmed (2026-10-25)
     logfseed,
     sigmaseed,
     # stats bins / normalizations
@@ -241,6 +272,8 @@ def evolve_chunk(
     # sinks / numerics
     anchor_sink=None,          # callable(snap, z, track_id[], M_BH_phys[], Lbol_phys[])
     record_merger_catalog=True,
+    merger_knobs=(1.0, 0.0, 0.0),   # (fraction, q_min, gw_loss); see core_functions/merger_knobs.py
+    rng_mergers=None,               # Generator for the merger-fraction draws (required if fraction < 1)
     use_parallel_kernel=True,  # prange — correct for the single-process node run
     logger=None,
 ):
@@ -252,6 +285,16 @@ def evolve_chunk(
     ``log_*`` stat arrays, the finalized merger-catalogue dict (code units, or
     None), and the z=0 survivor track ids + masses (code units).
     """
+    from baqaro.core_functions.merger_knobs import (
+        apply_merger_knobs, merger_knobs_active, MergerKnobs,
+    )
+    merger_knobs = MergerKnobs(*merger_knobs)      # 3-tuples still accepted
+    _knobs_on = merger_on and merger_knobs_active(*merger_knobs)
+    if _knobs_on and (merger_knobs.fraction < 1.0 or merger_knobs.fq_q0 > 0.0) and rng_mergers is None:
+        raise ValueError("evolve_chunk: rng_mergers is required when merger fraction < 1 or f(q) is on")
+    knob_totals = dict(n_pairs=0, n_binary=0, n_dropped_qmin=0, n_dropped_fq=0, n_dropped_fraction=0,
+                       mass_dropped=0.0, mass_gw_lost=0.0)
+
     n_lbins = len(qlf_bins) - 1
     n_mbins = len(bhmf_bins) - 1
     n_Lthr = len(log_L_thresholds)
@@ -339,6 +382,8 @@ def evolve_chunk(
                 fw_p_threshold=0.0,  # exact table (fiducial); 0.7 default = FW approx
                 L_bols_out=_buf_Lbols_out[:n_evolving], rng_buffers=_rng_buffers,
                 growth_max=growth_sum_max, madau_feff_correction=madau_feff_correction,
+                adaf_eta_crit=adaf_eta_crit,
+                adaf_mass_budget=adaf_mass_budget,
             )
             bh_curr[ev] = bh_out
             Lbol_curr[ev] = Lbol_out
@@ -375,6 +420,40 @@ def evolve_chunk(
                 if src_ids.size > 0:
                     src_pos = _to_storage(src_ids)
                     dest_pos = _to_storage(dest_ids)
+                    deposit = bh_prev[src_pos]
+                    # Merger-physics knobs (fraction / q_min / gw_loss), on the
+                    # immediate pairs; dropped pairs leave catalogue and deposit.
+                    if _knobs_on:
+                        keep, deposit, kst = apply_merger_knobs(
+                            deposit, bh_curr[dest_pos],
+                            fraction=merger_knobs[0], q_min=merger_knobs[1],
+                            gw_loss=merger_knobs[2], rng=rng_mergers, fq=merger_knobs.fq)
+                        for _k, _v in kst.items():
+                            knob_totals[_k] += _v
+                        src_ids, dest_ids = src_ids[keep], dest_ids[keep]
+                        src_pos, dest_pos, deposit = src_pos[keep], dest_pos[keep], deposit[keep]
+                if src_ids.size > 0:
+                    # Cycle guard (same as main_evolution.py): drop sources whose
+                    # chain does not terminate within 64 hops.
+                    _merger_mapping[src_pos] = dest_pos
+                    _cur = dest_pos.copy()
+                    _cyc = np.zeros(src_pos.size, dtype=bool)
+                    for _ in range(64):
+                        _al = _cur != -1
+                        if not _al.any():
+                            break
+                        _cyc |= _al & (_cur == src_pos)
+                        _cur = np.where(_al, _merger_mapping[np.where(_al, _cur, 0)], -1)
+                    _merger_mapping[src_pos] = -1
+                    _drop = _cyc | (_cur != -1)
+                    if _drop.any():
+                        if logger is not None:
+                            logger.warning(f"snap {i}: {int(_drop.sum())} merger sources in cycles/"
+                                           f"over-long chains dropped")
+                        _keep = ~_drop
+                        src_ids, dest_ids = src_ids[_keep], dest_ids[_keep]
+                        src_pos, dest_pos, deposit = src_pos[_keep], dest_pos[_keep], deposit[_keep]
+                if src_ids.size > 0:
                     # Record binary events BEFORE chain resolution (immediate
                     # dest), pre-merger masses: src from prev, dest post-accretion.
                     if catalog_builder is not None:
@@ -388,14 +467,14 @@ def evolve_chunk(
                     # Resolve chains A->B->C in storage space.
                     _merger_mapping[src_pos] = dest_pos
                     final_dest = dest_pos.copy()
-                    for _ in range(src_pos.size):
+                    for _ in range(min(src_pos.size, 256)):
                         nxt = _merger_mapping[final_dest]
                         chain = nxt != -1
                         if not np.any(chain):
                             break
                         final_dest[chain] = nxt[chain]
                     _merger_mapping[src_pos] = -1
-                    np.add.at(bh_curr, final_dest, bh_prev[src_pos])
+                    np.add.at(bh_curr, final_dest, deposit)
 
         # On-the-fly summary statistics at the stat grid (weight ≡ 1.0).
         if i in snap_to_zindex:
@@ -459,6 +538,7 @@ def evolve_chunk(
         "merger_catalog": catalog_builder.finalize() if catalog_builder is not None else None,
         "survivor_track_ids": survivor_track_ids,
         "survivor_M_z0_code": survivor_M_z0_code,
+        "merger_knob_totals": knob_totals if _knobs_on else None,
     }
 
 
@@ -486,7 +566,7 @@ def main():
     from baqaro.utils.my_dir import get_input_path_HBT_data, get_output_path
     from baqaro.utils.local_utils import get_mass_resolution_simulation
     from baqaro.utils.my_units import mass_units
-    from baqaro.utils.provenance import write_run_provenance
+    from baqaro.utils.provenance import write_run_provenance, halo_rate_patch_fields
 
     t_global = time.time()
 
@@ -513,6 +593,7 @@ def main():
     min_snap = identity["min_snap"]
     fold_subhalo_mass = identity["fold_subhalo_mass"]
     merger_delay_mode = identity["merger_delay_mode"]
+    halo_mass_def = identity.get("halo_mass_def", "lastmax")
     tdyn_fraction_default = identity["tdyn_fraction_default"]
     nbound_threshold = identity["nbound_threshold"]
     halo_filtering_mode = identity["halo_filtering_mode"]
@@ -521,6 +602,14 @@ def main():
     nonaccreting_zero_rate = identity["nonaccreting_zero_rate"]
     growth_sum_max = identity["growth_sum_max"]
     madau_feff_correction = identity["madau_feff_correction"]
+    adaf_eta_crit = identity["adaf_eta_crit"]
+    adaf_mass_budget = identity["adaf_mass_budget"]
+    if adaf_eta_crit > 0.0:
+        _budget_txt = ("eps_eff in the mass budget too" if adaf_mass_budget == "consistent"
+                       else "WIND budget: mass growth as without ADAF, only the light is dimmed")
+        print(f"[ADAF MODE] BAQARO_ADAF_ETA_CRIT={adaf_eta_crit:g} -> L_bol *= eta/eta_crit for "
+              f"eta < eta_crit (Habouzit+22; {_budget_txt}). Token "
+              f"'{adaf_suffix(adaf_eta_crit, adaf_mass_budget)}'.", flush=True)
     subsample_root_snap = identity["subsample_root_snap"]
     _registry_entry = identity["registry_entry"]
 
@@ -554,6 +643,15 @@ def main():
 
     accretion_on = True
     merger_on = env_bool("BAQARO_MERGER_ON", True)
+    # Merger-physics knobs (core_functions/merger_knobs.py); filename tokens
+    # come from physics_toggle_suffix like the other toggles.
+    from baqaro.core_functions.merger_knobs import (
+        read_merger_knobs_from_env, merger_knobs_active,
+    )
+    merger_knobs = read_merger_knobs_from_env()
+    if merger_knobs_active(*merger_knobs):
+        print(f"[MERGER KNOBS] fraction={merger_knobs[0]:g} q_min={merger_knobs[1]:g} "
+              f"gw_loss={merger_knobs[2]:g} fq=(q0={merger_knobs.fq_q0:g}, gamma={merger_knobs.fq_gamma:g})", flush=True)
     rad_efficiency_0 = 0.1
     rad_efficiency_model = os.environ.get("BAQARO_RAD_EFFICIENCY_MODEL", "madau+")
 
@@ -570,7 +668,12 @@ def main():
     name_file = paths["name_file"]
     path_stats, path_catalog, path_merger = paths["stats"], paths["catalog"], paths["merger"]
     os.makedirs(os.path.join(path_out, "evolution"), exist_ok=True)
-    logger = set_logger(os.path.join(path_out, "logs", f"bh_evolution_chunked_{name_file}.log"))
+    from baqaro.utils.run_identity import check_basename
+    for _k in ("stats", "catalog", "merger", "bh_evolution", "log"):
+        check_basename(paths[_k])     # written directly (concat_chunks adds .tmp to the combined ones)
+    paths["run_identity"].register(path_out, *(paths[k] for k in ("stats", "catalog", "merger", "bh_evolution",
+                                                                  "log")))
+    logger = set_logger(paths["log"])
 
     # ---------------------------------------------------------- halo data
     snapshots = np.arange(min_snap, max_snap + 1)
@@ -578,14 +681,12 @@ def main():
     ages = cosmo.age(redshifts)
     delta_times_snapshots = np.diff(ages, prepend=0.01)
 
-    name_file_halos = (
-        f"{simulation_name}_maxsnap{max_snap}_nboundthresh{nbound_threshold}"
-        f"_halofilter_{halo_filtering_mode}_tdynfraction_{tdyn_fraction_default}"
-    )
-    if fold_subhalo_mass:
-        name_file_halos += "_foldmass"
-    if merger_delay_mode != "instant_old":
-        name_file_halos += f"_{merger_delay_mode}"
+    # The ONE builder of the halo-product name (sim_config.halo_histories_name, 2026-11-06).
+    from baqaro.utils.sim_config import halo_histories_name
+    name_file_halos = halo_histories_name(
+        max_snap, nbound_threshold, halo_filtering_mode, tdyn_fraction_default,
+        simulation_name_=simulation_name, fold_subhalo_mass_=fold_subhalo_mass,
+        merger_delay_mode_=merger_delay_mode, halo_mass_def_=halo_mass_def)
     hist_dir = os.path.join(path_out, "halo_histories")
     path_file_halo_masses = os.path.join(hist_dir, f"halo_masses_{name_file_halos}.npy")
     path_file_cold = os.path.join(hist_dir, f"specific_cold_accretion_rates_{name_file_halos}.npy")
@@ -597,6 +698,15 @@ def main():
     mt_death_index = np.array(mt.snapshot_indexes_of_death)
     mt_track_ids = np.array(mt.track_ids)
     mt_merger_ids = np.array(mt.merger_track_ids)
+    if np.any(mt_merger_ids < -1) and not env_bool("BAQARO_ALLOW_WRAPPED_TREES", False):
+        # BAQARO_ALLOW_WRAPPED_TREES=1 runs the historical (buggy) behaviour on purpose,
+        # e.g. for an A/B against repaired trees. Never for a product.
+        raise RuntimeError(
+            "merger_track_ids holds values below -1: 32-bit-wrapped SinkTrackId targets "
+            "(HBT-HERONS bug, found 2026-09-05). A negative id would silently index from the "
+            "end of every array. Rebuild the trees with halo_mass_histories_saver "
+            "(get_merger_trees unwraps the ids)"
+            ".")
     mask_merged = mt_merger_ids != -1
     mask_disrupted = mt_merger_ids == -1
 
@@ -738,6 +848,8 @@ def main():
         merger_on=merger_on, nonaccreting_zero_rate=nonaccreting_zero_rate,
         rad_efficiency_0=rad_efficiency_0, rad_efficiency_model=rad_efficiency_model,
         growth_sum_max=growth_sum_max, madau_feff_correction=madau_feff_correction,
+        adaf_eta_crit=adaf_eta_crit,
+        adaf_mass_budget=adaf_mass_budget,
         logfseed=logfseed, sigmaseed=sigmaseed,
         qlf_bins=qlf_bins, qlf_normalization=qlf_normalization,
         bhmf_bins=bhmf_bins, bhmf_normalization=bhmf_normalization,
@@ -746,15 +858,21 @@ def main():
         log_L_thresholds=log_L_thresholds, Lcuts=Lcuts, lowest_cut=Lcuts[0],
         log_csi_10=10 ** nc.log_csi, mass_units_f32=np.float32(mass_units),
         anchor_sink=_anchor_sink, record_merger_catalog=merger_on, logger=logger,
+        merger_knobs=merger_knobs,
+        rng_mergers=_make_run_rng(base_rng_seed + 7919, chunk_id),
     )
     cat_file.close()
     print(f"Evolution loop done in {time.time()-t_loop:.1f}s", flush=True)
+    if out.get("merger_knob_totals"):
+        print(f"[MERGER KNOBS] totals: {out['merger_knob_totals']}", flush=True)
 
     # ------------------------------------------------------ write stats
     common_attrs = {
+        **halo_rate_patch_fields(path_out, name_file_halos),
         "engine": "main_evolution_chunked", "simulation_name": simulation_name,
         "max_snap": int(max_snap), "min_snap": int(min_snap), "erdf_model": erdf_model,
         "fold_subhalo_mass": bool(fold_subhalo_mass), "merger_delay_mode": merger_delay_mode,
+        "halo_mass_def": halo_mass_def,
         "tdyn_fraction_default": float(tdyn_fraction_default),
         "nbound_threshold": int(nbound_threshold), "halo_filtering_mode": halo_filtering_mode,
         "notes_file": notes_file, "bestfit_name": bestfit_name, "name_file": name_file,
@@ -771,6 +889,8 @@ def main():
         "sigmaseed": float(sigmaseed) if sigmaseed is not None else None,
         "growth_sum_max": float(growth_sum_max),
         "madau_feff_correction": bool(madau_feff_correction),
+        "adaf_eta_crit": float(adaf_eta_crit),
+        "adaf_mass_budget": str(adaf_mass_budget),
     }
     print(f"Writing stats to {path_stats}", flush=True)
     with h5py.File(path_stats, "w") as f:

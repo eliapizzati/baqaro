@@ -42,8 +42,8 @@ prange = [(-2.5, -0.5), (0.2, 2.0), (0.2, 1.0), (3.5, 7.3),
 # lines (68%), grouped by systematic family so the legend reads as 3 blocks:
 #   QLF sys-err (blues) | z=4 clustering (greens) | cERDF temperature (warm).
 #
-# Named sets — pick with BAQARO_ROBUSTNESS_SET (default "ck22final", the
-# adopted fiducial `qcc_ck22final_v1`). Older sets need their own emulator
+# Named sets — pick with BAQARO_ROBUSTNESS_SET (default "adaf003lfz7", the
+# adopted fiducial `qcclfz7_adaf003_K22_v1`). Older sets need their own emulator
 # identity via the BAQARO_PAPER_MCMC_* overrides. The variation tags differ
 # between suites (e.g. `z4err1` vs `z4allf` for the z=4-original-errors run),
 # so each set is an explicit list rather than a prefix swap.
@@ -99,12 +99,29 @@ _RUN_SETS = {
         (r"cERDF, $T = 10000$",             "ck22g621ml_T10000",    "#CC3311", False),
     ],
 }
-# Default tracks the adopted fiducial (qcc_ck22final_v1). Older sets are still
+# adaf003lfz7 = the "lfz7 wind" fiducial (qcclfz7_adaf003_K22_v1, 2026-10-25): adaf003
+# emulators, 4 likelihood corrections, z=7 QLF. Baseline tag
+# adaf003lfz7_10k, variations adaf003lfz7_<var> (logs/adaf_experiment/run_robustness_adaf003lfz7.sh).
+# Render with BAQARO_PAPER_MCMC_NOTES_FILE_EMULATION=adaf003_z0_g6.21_K22_smooth
+# BAQARO_PAPER_MCMC_MERGER_DELAY_MODE=instant_new_v2 BAQARO_PAPER_MCMC_ADAF_ETA_CRIT=0.03
+# BAQARO_PAPER_MCMC_ADAF_MASS_BUDGET=wind (defaults after the flip).
+_RUN_SETS["adaf003lfz7"] = [
+    ("Fiducial (QLF sys. error = 0.3,\n"
+     r"Corr $z{=}4$ errors $\times 2$, cERDF $T = 5000$)",
+     "adaf003lfz7_10k", "black", True),
+    ("QLF, sys. error = 0.2",           "adaf003lfz7_syserr0p2", "#88CCEE", False),
+    ("QLF, sys. error = 0.4",           "adaf003lfz7_syserr0p4", "#4477AA", False),
+    (r"Corr, $z{=}4$ excluded",         "adaf003lfz7_noz4",      "#117733", False),
+    (r"Corr, $z{=}4$ original errors",  "adaf003lfz7_z4err1",    "#44AA99", False),
+    (r"cERDF, $T = 1000$",              "adaf003lfz7_T1000",     "#EE7733", False),
+    (r"cERDF, $T = 10000$",             "adaf003lfz7_T10000",    "#CC3311", False),
+]
+# Default tracks the adopted fiducial (qcclfz7_adaf003_K22_v1). Older sets are still
 # available via BAQARO_ROBUSTNESS_SET=<name> (+ the BAQARO_PAPER_MCMC_* overrides
 # that repoint the emulator identity).
-RUNS = _RUN_SETS[os.environ.get("BAQARO_ROBUSTNESS_SET", "ck22final")]
+RUNS = _RUN_SETS[os.environ.get("BAQARO_ROBUSTNESS_SET", "adaf003lfz7")]
 
-_base = fd.name_file_mcmc          # emulator identity shared by every chain
+_base = fd.run_identity_mcmc       # emulator identity shared by every chain
 _combo = "qlf+cerdf+corr"
 
 
@@ -118,7 +135,7 @@ MIN_STEPS = int(os.environ.get("BAQARO_ROBUSTNESS_MIN_STEPS", "9500"))
 
 
 def _load(notes):
-    p = os.path.join(fd.mcmc_dir, f"mcmc_{_base}_{_combo}_{notes}.h5")
+    p = _base.mcmc_file(fd.path_out, _combo, notes)    # bounded chain name, legacy chains resolved
     if not os.path.exists(p):
         print(f"  [robustness] SKIP (missing): {notes}")
         return None

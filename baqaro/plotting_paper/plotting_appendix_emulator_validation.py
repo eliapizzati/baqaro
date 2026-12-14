@@ -15,7 +15,7 @@ For each of QLF, cERDF, QHMF (the three observables fed to the
 likelihood) we:
 
   1. Load the production training set
-     (`training_data_emulation_..._clean_z0_g6.21_K22_final_...hdf5`, via ``fiducial_data``).
+     (`training_data_emulation_..._adaf003_z0_g6.21_K22_...hdf5`, via ``fiducial_data``).
   2. Apply the production "bad sim" filter from `main_emulation.py`:
      drop any sim with >80% bins below `physical_floor` in any of the
      four tracked stats (per-stat OR, deduplicated across stats).
@@ -82,8 +82,9 @@ name_fig_curves  = "appendix_emulator_curves"
 # the cache and re-render in seconds. Set BAQARO_APPENDIX_VALIDATION_REFIT=1
 # to force a re-fit even when the cache exists.
 def _cache_path():
+    # named after the emulators' identity, bounded (utils/run_identity.py; unchanged when it fits)
     cache_dir = os.path.join(str(fd.path_out), "emulators")
-    return os.path.join(cache_dir, f"appendix_validation_{fd.name_file_mcmc}.npz")
+    return os.path.join(cache_dir, fd.run_identity_mcmc.derived_name("appendix_validation_", ".npz"))
 
 
 def _sg_cache_path():
@@ -91,8 +92,7 @@ def _sg_cache_path():
     keyed on the training file so it survives across renders. Re-renders
     (~minutes -> seconds) avoid the slow `smooth_function_rows` pass."""
     cache_dir = os.path.join(str(fd.path_out), "emulators")
-    return os.path.join(cache_dir,
-                         f"appendix_validation_sg_{fd.name_file_mcmc}.npz")
+    return os.path.join(cache_dir, fd.run_identity_mcmc.derived_name("appendix_validation_sg_", ".npz"))
 
 
 def _sg_cache_fingerprint(training_file):
@@ -142,9 +142,11 @@ def _resolve_training_file():
     override = os.environ.get("BAQARO_APPENDIX_VALIDATION_TRAINING_FILE", "").strip()
     if override:
         return override
-    nfm_train = fd.name_file_mcmc.replace("_smooth", "")
-    candidate = os.path.join(str(fd.path_out), "training",
-                              f"training_data_emulation_{nfm_train}.hdf5")
+    # The training set of the emulators: the emulation notes without the `_smooth` label
+    # (adaf003_z0_g6.21_K22_smooth -> adaf003_z0_g6.21_K22), through the identity (bounded name,
+    # an existing pre-rule file resolved).
+    notes_train = (fd.MCMC_RESOLVED["notes_file_emulation"] or "").replace("_smooth", "")
+    candidate = fd.run_identity_mcmc.replace(notes_file=notes_train or None).training_file(str(fd.path_out))
     if not os.path.exists(candidate):
         raise FileNotFoundError(
             f"Could not resolve training file for {fd.name_file_mcmc}.\n"

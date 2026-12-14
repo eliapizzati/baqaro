@@ -76,10 +76,11 @@ from qhtools.utils.cosmology import cosmo
 
 # Pinned fiducial run (force-sets BAQARO_* before load_data_to_plot resolves).
 from baqaro.plotting_paper.fiducial_data import (
-    path_file, path_out, name_file, name_file_halos, boxsize,
+    path_file, path_out, run_identity, name_file_halos, boxsize,
     load_simulation_metadata,
 )
 from baqaro.plotting_paper import plot_config
+from baqaro.plotting_common.load_data_to_plot import jump_cut_token, jump_cut_mask, jump_cut_threshold
 from baqaro.plotting_common.plot_config import save_fig, maybe_show
 
 
@@ -94,19 +95,31 @@ DLOGM = float(os.environ.get("BAQARO_MERGER_MAP_DLOGM", "0.4"))
 Z_MAX = float(os.environ.get("BAQARO_MERGER_MAP_ZMAX", "8"))
 DZ = float(os.environ.get("BAQARO_MERGER_MAP_DZ", "0.5"))  # tree-path z-binning only
 VMIN_LOG = float(os.environ.get("BAQARO_MERGER_MAP_VMIN", "1e-3"))  # log colour-scale floor
+# x axis: "time" (default, cosmic time in Gyr, redshift on the top axis) or "z"
+# (the original redshift-binned map). The time axis was adopted for the referee
+# revision: equal-width redshift bins compress z<1 (more than half of cosmic
+# history) into two columns and visually overweight the high-z, accretion-
+# dominated cells. Time bins are built by merging consecutive saved-snapshot
+# gaps until each spans at least DT_GYR, so no display bin is empty whatever
+# the run's snapshot cadence. Catalog path only (the tree path is z-binned).
+XAXIS = os.environ.get("BAQARO_MERGER_MAP_XAXIS", "time").strip().lower()
+DT_GYR = float(os.environ.get("BAQARO_MERGER_MAP_DT", "0.5"))
+Z_TICKS_TOP = [0, 0.5, 1, 2, 3, 5, 8]
 
 M_LO, M_HI = 10 ** LOG_M_LO, 10 ** LOG_M_HI
 M_EDGES = np.arange(LOG_M_LO, LOG_M_HI + 1e-6, DLOGM)
 M_CENT = 0.5 * (M_EDGES[1:] + M_EDGES[:-1])
 Z_EDGES = np.arange(0.0, Z_MAX + 1e-6, DZ)
 
-_run_id = os.path.splitext(os.path.basename(path_file))[0].replace("bh_evolution_", "")
+# The run tag of the caches: the run's identity plus the jump-cut token (the jump cut changes
+# both the numerator and the denominator). Equal to the stem of `path_file` for every product
+# whose name is not compacted (utils/run_identity.py), so existing caches keep their names.
+_run_id = run_identity.name_file + jump_cut_token()
 
 # --- which rho_mrg path? Catalog if the run wrote one, else merger trees. ------
 # The catalog is the SAME run's exact merger record; the trees are a
 # reconstruction. Prefer the catalog whenever it exists (see module docstring).
-CATALOG_PATH = os.path.join(path_out, "evolution",
-                            f"merger_catalog_{name_file}.hdf5")
+CATALOG_PATH = run_identity.merger_catalog_file(path_out)   # the run's own catalogue (bounded name, legacy resolved)
 HAS_CATALOG = os.path.exists(CATALOG_PATH)
 _METHOD = "catalog" if HAS_CATALOG else "trees"
 # Opt out of the catalog (e.g. to reproduce a figure on a run that has one).
@@ -127,7 +140,7 @@ _grid_key = hashlib.md5(
 ).hexdigest()[:8]
 CACHE = os.path.join(
     path_out, "plots",
-    f"merger_fraction_cache_{_run_id}_{_METHOD}_grid{_grid_key}.npz",
+    run_identity.derived_name("merger_fraction_cache_", f"{jump_cut_token()}_{_METHOD}_grid{_grid_key}.npz"),
 )
 # Catalog-path PER-GAP cache: the expensive catalog scan (ΔM_mrg / ΔM_tot per
 # mass-bin per saved-snapshot gap), keyed on run + mass grid + estimator ONLY
@@ -136,9 +149,15 @@ CACHE = os.path.join(
 _gap_key = hashlib.md5(
     repr((LOG_M_LO, LOG_M_HI, DLOGM, _METHOD, _ESTIMATOR)).encode()
 ).hexdigest()[:8]
+# A run id past ~150 characters (long variant token chains) pushes the cache name
+# over the 255-byte filename limit: keep a readable head and an md5 of the full id
+# (2026-11-07). Already bounded (<= 188 bytes), so it stays as it is rather than move to
+# derived_name (utils/run_identity.py), which would rename the caches made under this rule.
+_run_tag = _run_id if len(_run_id) <= 150 else \
+    f"{_run_id[:100]}__{hashlib.md5(_run_id.encode()).hexdigest()[:10]}"
 CACHE_GAP = os.path.join(
     path_out, "plots",
-    f"merger_fraction_gapcache_{_run_id}_{_gap_key}.npz",
+    f"merger_fraction_gapcache_{_run_tag}_{_gap_key}.npz",
 )
 
 
@@ -225,6 +244,11 @@ def _mrg_mass_by_gap(loader, redshifts):
             gap_idx = (N - k) - 1
             keep = ((M_sec > 0) & (M_desc >= M_LO) & (M_desc <= M_HI)
                     & (gap_idx >= 0) & (gap_idx <= N - 2))
+            if jump_cut_threshold is not None:
+                # the jump cut: a merger ONTO a flagged track at or after its jump is
+                # removed, as its descendant's growth is removed from the denominator
+                dest_all = np.asarray(c["descendant_id"][s:e])
+                keep &= ~jump_cut_mask(dest_all, redshifts=zz)
             if not np.any(keep):
                 continue
 
@@ -419,6 +443,54 @@ def _rebin_gaps_to_z(z_rep, tg, mg):
     return z_cent, f
 
 
+def _age(z):
+    """Cosmic time [Gyr] at redshift(s) z (elementwise)."""
+    return np.array([cosmo.age(max(float(zz), 1e-3)) for zz in np.atleast_1d(z)])
+
+
+def _rebin_gaps_to_t(z_rep, tg, mg):
+    """Time-axis analogue of ``_rebin_gaps_to_z``.
+
+    Gap i (ascending z_rep) accumulates ΔM between the saved snapshot just above
+    it in redshift and z_rep[i], i.e. over cosmic times (t(z_rep[i+1]), t(z_rep[i])].
+    Consecutive gaps (from high to low z, restricted to z <= Z_MAX) are merged
+    until a display bin spans >= DT_GYR; numerator and denominator are summed
+    per bin before taking the ratio (mass-weighted, as in the z version).
+    Returns the bin EDGES in Gyr (len n_bins+1) and f (n_m, n_bins).
+    """
+    z_rep = np.asarray(z_rep)
+    t_rep = _age(z_rep)                       # lower-z (later-time) end of each gap
+    # Earlier-time end of gap i = t of the next-higher-z rep; the highest-z gap
+    # gets the width of its neighbour.
+    t_lo = np.empty_like(t_rep)
+    t_lo[:-1] = t_rep[1:]
+    t_lo[-1] = t_rep[-1] - (t_rep[-2] - t_rep[-1]) if t_rep.size > 1 else t_rep[-1] - DT_GYR
+    use = z_rep <= Z_MAX
+    order = np.argsort(t_rep[use])            # ascending time
+    t_hi_u, t_lo_u = t_rep[use][order], t_lo[use][order]
+    tg_u, mg_u = tg[:, use][:, order], mg[:, use][:, order]
+
+    edges, TGs, MGs = [t_lo_u[0]], [], []
+    acc_t, acc_m, start = np.zeros(tg.shape[0]), np.zeros(tg.shape[0]), t_lo_u[0]
+    for k in range(t_hi_u.size):
+        acc_t += np.nan_to_num(tg_u[:, k]); acc_m += np.nan_to_num(mg_u[:, k])
+        last = (k == t_hi_u.size - 1)
+        if (t_hi_u[k] - start >= DT_GYR) or last:
+            edges.append(t_hi_u[k]); TGs.append(acc_t.copy()); MGs.append(acc_m.copy())
+            acc_t[:] = 0.0; acc_m[:] = 0.0; start = t_hi_u[k]
+    TG, MG = np.array(TGs).T, np.array(MGs).T
+    with np.errstate(divide="ignore", invalid="ignore"):
+        f = MG / TG
+    f[TG <= 0] = np.nan
+    edges = np.asarray(edges)
+    for k in range(TG.shape[1]):
+        if TG[:, k].sum() > 0:
+            print(f"  t={edges[k]:5.2f}-{edges[k+1]:5.2f} Gyr: ΣΔM_tot={np.nansum(TG[:, k]):.3e}  "
+                  f"ΣΔM_mrg={np.nansum(MG[:, k]):.3e}  "
+                  f"f={np.nansum(MG[:, k])/max(np.nansum(TG[:, k]),1e-30):.3f}", flush=True)
+    return edges, f
+
+
 _recompute = os.environ.get("BAQARO_MERGER_MAP_RECOMPUTE", "0") == "1"
 if HAS_CATALOG:
     # Catalog path: load/compute the PER-GAP numerator/denominator (the expensive
@@ -432,8 +504,14 @@ if HAS_CATALOG:
         os.makedirs(os.path.dirname(CACHE_GAP), exist_ok=True)
         np.savez(CACHE_GAP, z_rep=z_rep, m_cent=m_cent, tg=tg_gap, mg=mg_gap)
         print(f"Cached per-gap grid -> {CACHE_GAP}", flush=True)
-    z_cent, f_grid = _rebin_gaps_to_z(z_rep, tg_gap, mg_gap)
+    if XAXIS == "time":
+        t_edges, f_grid = _rebin_gaps_to_t(z_rep, tg_gap, mg_gap)
+    else:
+        z_cent, f_grid = _rebin_gaps_to_z(z_rep, tg_gap, mg_gap)
 else:
+    if XAXIS == "time":
+        print("Time axis needs the merger-catalog path; falling back to the z axis.")
+        XAXIS = "z"
     # Tree path: already DZ-binned internally; cache the final f as before.
     if os.path.exists(CACHE) and not _recompute:
         print(f"Loading cached grid ({_METHOD}): {CACHE}", flush=True)
@@ -462,8 +540,14 @@ cmap.set_bad("0.86")  # no-BH-yet cells (NaN) -> light gray
 disp = np.where(np.isfinite(f_grid), np.clip(f_grid, VMIN_LOG, 1.0), np.nan)
 fm = np.ma.masked_invalid(disp)
 
-pcm = ax.pcolormesh(z_cent, m_cent, fm, shading="nearest", cmap=cmap,
-                    norm=LogNorm(vmin=VMIN_LOG, vmax=1.0))
+if XAXIS == "time":
+    pcm = ax.pcolormesh(t_edges, M_EDGES, fm, shading="flat", cmap=cmap,
+                        norm=LogNorm(vmin=VMIN_LOG, vmax=1.0))
+    x_cent = 0.5 * (t_edges[:-1] + t_edges[1:])
+else:
+    pcm = ax.pcolormesh(z_cent, m_cent, fm, shading="nearest", cmap=cmap,
+                        norm=LogNorm(vmin=VMIN_LOG, vmax=1.0))
+    x_cent = z_cent
 cb = fig.colorbar(pcm, ax=ax, pad=0.012)
 cb.set_label(r"merger fraction  $\dot{\rho}_{\rm mrg}/\dot{\rho}_{\rm tot}$")
 cb.ax.minorticks_on()
@@ -471,11 +555,27 @@ cb.ax.minorticks_on()
 # f=0.5 dominance contour (drawn only where finite)
 ff = np.where(np.isfinite(f_grid), f_grid, 0.0)
 if np.nanmax(f_grid) >= 0.5:
-    ax.contour(z_cent, m_cent, ff, levels=[0.5], colors="cyan", linewidths=1.8)
+    ax.contour(x_cent, m_cent, ff, levels=[0.5], colors="cyan", linewidths=1.8)
 
-ax.set_xlim(0, Z_MAX)
+if XAXIS == "time":
+    from matplotlib.ticker import NullLocator
+    _t0 = float(_age(0.0)[0])
+    ax.set_xlim(float(t_edges[0]), _t0)
+    ax.set_xlabel(r"Cosmic time [Gyr]", labelpad=2)
+    # Redshift on the top axis (same convention as the single-tree figure).
+    _t_of_z = lambda z: np.interp(np.asarray(z, float), _zg, _tg_of_z)
+    _z_of_t = lambda t: np.interp(np.asarray(t, float), _tg_of_z[::-1], _zg[::-1])
+    _zg = np.linspace(0.0, 20.0, 1201)
+    _tg_of_z = _age(_zg)
+    ax_top = ax.secondary_xaxis("top", functions=(_z_of_t, _t_of_z))
+    ax_top.set_xticks(Z_TICKS_TOP)
+    ax_top.set_xticklabels([f"{z:g}" for z in Z_TICKS_TOP])
+    ax_top.set_xlabel(r"Redshift $z$", labelpad=2)
+    ax_top.xaxis.set_minor_locator(NullLocator())
+else:
+    ax.set_xlim(0, Z_MAX)
+    ax.set_xlabel(r"Redshift $z$", labelpad=2)
 ax.set_ylim(LOG_M_LO, LOG_M_HI)
-ax.set_xlabel(r"Redshift $z$", labelpad=2)
 ax.set_ylabel(r"$\log_{10}\, M_{\rm BH}$ [$M_\odot$]", labelpad=2)
 ax.minorticks_on()
 

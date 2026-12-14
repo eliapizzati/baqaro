@@ -32,7 +32,7 @@ from scipy.ndimage import gaussian_filter1d
 from baqaro.emulation.loading_helpers import load_emulators
 from baqaro.plotting_common.plot_config import z_scalar_mapper, fig_ext
 from baqaro.inference.comparison_config import (
-    RUNS, name_file, short_name, path_out, source_dir, notes_suffix, load_flat_samples,
+    RUNS, run_identity, short_name, path_out, source_dir, notes_suffix, load_flat_samples,
     comparison_plots_dir, active_likelihoods,
 )
 
@@ -61,7 +61,7 @@ emulator_flags = {
     "cerdf": PLOT_FLAGS["cerdf"],
     "qhmf": PLOT_FLAGS["corr"],
 }
-emulators = load_emulators(path_out, name_file, emulator_flags)
+emulators = load_emulators(path_out, run_identity, emulator_flags)
 
 runs_data = []
 for run in RUNS:

@@ -182,6 +182,7 @@ min_snap = 0
 from baqaro.utils.sim_config import (
     max_snap, env_bool,
     FIDUCIAL_GROWTH_SUM_MAX, FIDUCIAL_MADAU_FEFF_CORRECTION,
+    adaf_eta_crit_from_env, adaf_mass_budget_from_env, adaf_suffix, check_adaf_feff,
 )
 
 
@@ -219,6 +220,25 @@ if madau_feff_correction != FIDUCIAL_MADAU_FEFF_CORRECTION:
           f"{'on' if madau_feff_correction else 'off'} -> NOT the fiducial "
           f"setting ({'on' if FIDUCIAL_MADAU_FEFF_CORRECTION else 'off'}); "
           "must match the forward run.")
+# ADAF luminosity regime (Habouzit+22; 2026-10-13). BAQARO_ADAF_ETA_CRIT > 0 ->
+# the engine scales L_bol by eta/eta_crit below eta_crit (and, under the consistent budget, puts the same eps_eff in the mass budget; the fiducial wind budget dims the light only), the
+# training filename gets `_adaf{eta}` after `_feffcorr` (growth_feff_suffix emits
+# the same token for every reader), and config["adaf_eta_crit"] is set -- ONLY
+# when on, because config enters every run_id hash.
+# Must match the forward run; 0.03 in the fiducial.
+# BAQARO_ADAF_MASS_BUDGET=wind (2026-10-25): mass growth as without ADAF, only the
+# light dimmed; token `_adaf{eta}wind`; config["adaf_mass_budget"] set ONLY when on
+# AND wind, so every consistent-budget run_id is unchanged.
+adaf_eta_crit = adaf_eta_crit_from_env()
+adaf_mass_budget = adaf_mass_budget_from_env()
+# consistent budget + f_eff OFF would bias the table/Branch-C mean growth (review M2).
+check_adaf_feff(adaf_eta_crit, adaf_mass_budget, madau_feff_correction, producer='main_training')
+if adaf_eta_crit > 0.0:
+    _budget_txt = ("eps_eff in the mass budget too" if adaf_mass_budget == "consistent"
+                   else "WIND budget: mass growth as without ADAF, only the light is dimmed")
+    print(f"[ADAF MODE] training with BAQARO_ADAF_ETA_CRIT={adaf_eta_crit:g} -> "
+          f"L_bol *= eta/eta_crit for eta < eta_crit (Habouzit+22; {_budget_txt}); "
+          f"tagging filename '{adaf_suffix(adaf_eta_crit, adaf_mass_budget)}'.")
 
 # Per-snapshot growth-sum cap (numerical guardrail mode), mirrored from
 # core_functions/main_evolution.py so a capped emulator can be trained
@@ -243,7 +263,8 @@ halo_filtering_mode = "global"  # Options: "local", "global"
 
 # Must match the saver run that produced the halo files we load below.
 # See get_merger_trees() for the merger modes.
-from baqaro.utils.sim_config import fold_subhalo_mass, merger_delay_mode
+from baqaro.utils.sim_config import (
+    fold_subhalo_mass, merger_delay_mode, halo_mass_def, halo_histories_name)
 
 # tdyn_fraction_default is sim-dependent (sim_config.py). 0.20 at
 # L2800N5040, 0.25 at L2800N10080.
@@ -342,17 +363,10 @@ path_in = os.path.join(folder_hbt, "OrderedSubSnap_{snap_nr:03d}.hdf5")
 
 
 # --- Output File Naming ---
-name_file = "{}_erdf_{}_maxsnap_{}".format(
-    simulation_name, erdf_model, max_snap
-    )
-
-if fold_subhalo_mass:
-    name_file += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file += "_{}".format(merger_delay_mode)
-
-if notes_file is not None:
-    name_file += "_{}".format(notes_file)
+# Same grammar as main_evolution.py (utils.run_identity.RunIdentity): no bestfit
+# token (a training set spans the parameter box), the subset tag carries the chunk
+# ids of a partitioned run, then the model tokens `_g{cap}[_feffcorr][_adaf..]`.
+from baqaro.utils.run_identity import RunIdentity
 
 # Append subset tag so subsampled training sets land in different files
 # from production full-sim runs.
@@ -369,23 +383,33 @@ if use_subsample:
         chunk_id=chunk_id,
         n_chunks=n_chunks,
     )
-    name_file += f"_sub_{subset_tag}"
 
-# Tag the output filename when running in growth-cap mode so capped training
-# products do not silently overwrite the fiducial. Default 50.0 -> no token.
-# Same compact format + token order (g before feffcorr) as main_evolution.py.
-if growth_sum_max != 50.0:
-    if float(growth_sum_max).is_integer():
-        _g_tok = f"g{int(growth_sum_max)}"
-    else:
-        _g_tok = f"g{growth_sum_max:g}"
-    name_file += f"_{_g_tok}"
+run_identity = RunIdentity(
+    simulation_name=simulation_name, max_snap=max_snap, erdf_model=erdf_model,
+    fold_subhalo_mass=fold_subhalo_mass, merger_delay_mode=merger_delay_mode,
+    halo_mass_def=halo_mass_def,
+    notes_file=notes_file, subset_tag=subset_tag if use_subsample else None,
+    growth_sum_max=growth_sum_max, madau_feff_correction=madau_feff_correction,
+    adaf_eta_crit=adaf_eta_crit, adaf_mass_budget=adaf_mass_budget,
+)
+name_file = run_identity.name_file
 
-if madau_feff_correction:
-    name_file += "_feffcorr"
-
-path_file = os.path.join(path_out, "training", f"training_data_emulation_{name_file}.hdf5")
-path_log = os.path.join(path_out, "logs", f"training_data_emulation_{name_file}.log")
+# BAQARO_TRAINING_PATH_SUFFIX (e.g. "_part2"): filename only -- name_file (and
+# so every run_id) is untouched, so merge_training_parts can fold the file back
+# into the main one later. Lets e.g. local batch 4 run in parallel with batch 3.
+from baqaro.emulation.writing_helpers import training_output_paths
+_path_suffix = os.environ.get("BAQARO_TRAINING_PATH_SUFFIX", "")
+# Bounded names (utils/run_identity.py, 2026-11-19): the historical full name when it fits, else a compacted
+# name + hash; an existing pre-rule training file is resolved, so an APPEND continues the same file.
+path_file, path_log = training_output_paths(path_out, run_identity, _path_suffix)
+from baqaro.utils.run_identity import check_basename
+for _p in (path_file, path_log):
+    check_basename(_p)                            # the training writer uses no temporary name
+run_identity.register(path_out, path_file, path_log)   # no-op unless the name is compacted
+if _path_suffix:
+    print(f"[PATH SUFFIX] BAQARO_TRAINING_PATH_SUFFIX={_path_suffix!r}: writing to "
+          f"{os.path.basename(path_file)} (name_file/run_ids unchanged; merge with "
+          f"emulation.merge_training_parts afterwards)", flush=True)
 
 # ==============================================================================
 # APPEND GUARD — protects an existing training set from an accidental bare run
@@ -436,13 +460,12 @@ delta_times_snapshots = np.diff(ages_of_the_universe, prepend=0.01)  # Gyr
 
 # --- Build File Paths for Precomputed Data ---
 
-name_file_halos = "{}_maxsnap{}_nboundthresh{}_halofilter_{}_tdynfraction_{}".format(
-    simulation_name, max_snap, nbound_threshold, halo_filtering_mode, tdyn_fraction_default
-)
-if fold_subhalo_mass:
-    name_file_halos += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file_halos += "_{}".format(merger_delay_mode)
+# The ONE builder of the halo-product name (sim_config.halo_histories_name, 2026-11-06).
+name_file_halos = halo_histories_name(
+    max_snap, nbound_threshold, halo_filtering_mode, tdyn_fraction_default,
+    simulation_name_=simulation_name, fold_subhalo_mass_=fold_subhalo_mass,
+    merger_delay_mode_=merger_delay_mode, halo_mass_def_=halo_mass_def)
+assert name_file_halos.endswith(run_identity.halo_tokens), (name_file_halos, run_identity.halo_tokens)
 
 name_file_accretion = "accretion_rates_{}".format(name_file_halos)
 name_file_specific_cold_accretion = "specific_cold_accretion_rates_{}".format(name_file_halos)
@@ -477,6 +500,15 @@ mt_birth_index = np.array(merger_trees.snapshot_indexes_of_birth)  # Snapshot of
 mt_death_index = np.array(merger_trees.snapshot_indexes_of_death)  # Snapshot of halo death (-1 = alive)
 mt_track_ids = np.array(merger_trees.track_ids)                    # Unique halo track ID
 mt_merger_ids = np.array(merger_trees.merger_track_ids)            # Track ID of merger target (-1 = disrupted)
+if np.any(mt_merger_ids < -1) and not env_bool("BAQARO_ALLOW_WRAPPED_TREES", False):
+    # BAQARO_ALLOW_WRAPPED_TREES=1 runs the historical (buggy) behaviour on purpose,
+    # e.g. for an A/B against repaired trees. Never for a product.
+    raise RuntimeError(
+        "merger_track_ids holds values below -1: 32-bit-wrapped SinkTrackId targets "
+        "(HBT-HERONS bug, found 2026-09-05). A negative id would silently index from the "
+        "end of every array. Rebuild the trees with halo_mass_histories_saver "
+        "(get_merger_trees unwraps the ids)"
+        ".")
 print("Prefetch complete.")
 
 # --- Precompute Constant Masks ---
@@ -501,8 +533,9 @@ if use_subsample:
         subsample_log_M_lo, subsample_log_M_hi, subsample_n_bins + 1
     )
     subsets_dir = os.path.join(path_out, "halo_subsets")
+    name_file_halos_subset = name_file_halos      # the subset + its eager caches are named after this
     subset_path = os.path.join(
-        subsets_dir, f"subset_{name_file_halos}_{subset_tag}.npz"
+        subsets_dir, f"subset_{name_file_halos_subset}_{subset_tag}.npz"
     )
 
     if os.path.exists(subset_path):
@@ -582,11 +615,11 @@ if use_subsample:
     print("Eager-loading subset halo data into RAM (multi-node friendly)...")
     _t_eager = time.time()
     _eager_cache_masses = os.path.join(
-        subsets_dir, f"subset_{name_file_halos}_{subset_tag}__halo_masses.npy"
+        subsets_dir, f"subset_{name_file_halos_subset}_{subset_tag}__halo_masses.npy"
     )
     _eager_cache_rates = os.path.join(
         subsets_dir,
-        f"subset_{name_file_halos}_{subset_tag}__specific_cold_accretion_rates.npy",
+        f"subset_{name_file_halos_subset}_{subset_tag}__specific_cold_accretion_rates.npy",
     )
     halo_masses_all = extract_subset_slice_cached(
         full_path=path_file_halo_masses,
@@ -715,6 +748,7 @@ output_datasets = {
     "log_cerdfs": (n_z, n_Lthr, n_mbins),
     "log_qhmfs":  (n_z, n_Lthr, n_mbins),
 }
+
 
 print("Initializing training file at", path_file)
 # Default behavior: REFUSE to write into an existing HDF5 with a different
@@ -864,6 +898,13 @@ config = {
     "logger": logger,
 }
 
+# Only when on: the config enters every run_id hash, so an always-present key
+# would change the run_ids of existing training files and defeat resuming them.
+if adaf_eta_crit > 0.0:
+    config["adaf_eta_crit"] = float(adaf_eta_crit)   # read by run_single_model; absent = off
+    if adaf_mass_budget != "consistent":
+        config["adaf_mass_budget"] = adaf_mass_budget   # absent = consistent (run_ids unchanged)
+
 print("Writing training metadata to", path_file)
 write_training_metadata(path_file, config)
 
@@ -883,7 +924,7 @@ if training_design not in ("global_sobol", "local_box"):
     )
 
 # Tighter param box used only when training_design == "local_box": the
-# refinement box that brackets the adopted fiducial's (`qcc_ck22final_v1`) DE
+# refinement box that brackets the `qcc_ck22final_v1` DE
 # optima across all four likelihood arms. It is a valid sub-box of the global
 # param_definitions_emulation. Per-param BAQARO_LOCAL_<PARAM>_LO/_HI override it.
 local_bounds = {
@@ -991,6 +1032,7 @@ with h5py.File(path_file, "a") as _prov_f:
         "erdf_model": erdf_model,
         "fold_subhalo_mass": bool(fold_subhalo_mass),
         "merger_delay_mode": merger_delay_mode,
+        "halo_mass_def": halo_mass_def,
         "tdyn_fraction_default": float(tdyn_fraction_default),
         "nbound_threshold": int(nbound_threshold),
         "halo_filtering_mode": halo_filtering_mode,
@@ -1006,5 +1048,9 @@ with h5py.File(path_file, "a") as _prov_f:
         "n_z": int(len(snapshots_to_save)),
         "snapshots_to_save": ",".join(str(s) for s in snapshots_to_save),
         "param_ranges_json": _json.dumps(param_definitions_emulation),
+        "growth_sum_max": float(growth_sum_max),
+        "madau_feff_correction": bool(madau_feff_correction),
+        "adaf_eta_crit": float(adaf_eta_crit),
+        "adaf_mass_budget": adaf_mass_budget,
     })
 print("Wrote run provenance to", path_file)

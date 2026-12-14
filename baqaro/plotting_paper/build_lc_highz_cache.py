@@ -45,6 +45,7 @@ from baqaro.plotting_paper.fiducial_data import (
     path_file_lc_highz_fid,
     path_out,
 )
+from baqaro.utils.run_identity import fit_name
 
 # Selection epoch — MUST match Z_SELECT in plotting_lightcurves_highz.py.
 Z_SELECT = 6.0
@@ -58,10 +59,12 @@ _FH_DATASETS = {
 
 
 def lc_highz_cache_path(name_file):
-    """Cache filename for a given FH ``name_file`` (creates the dir)."""
+    """Cache filename for a given FH ``name_file`` (the run's ``name_file`` attribute; creates
+    the dir). Bounded like every product name (``utils.run_identity.fit_name``): exactly
+    ``lc_highz_cache_{name_file}.npz`` whenever that fits in 240 bytes."""
     cache_dir = os.path.join(path_out, "full_history_cache")
     os.makedirs(cache_dir, exist_ok=True)
-    return os.path.join(cache_dir, f"lc_highz_cache_{name_file}.npz")
+    return os.path.join(cache_dir, fit_name("lc_highz_cache_", name_file, ".npz"))
 
 
 def build_cache():

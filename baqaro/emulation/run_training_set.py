@@ -33,9 +33,53 @@ import psutil
 from baqaro.emulation.create_parameter_training import create_emulation_parameters_sobol
 from baqaro.emulation.run_single_model import run_one_model
 from baqaro.emulation.writing_helpers import append_run_started, load_existing_run_ids, make_run_id, mark_failed, write_run_outputs_and_mark_done, init_training_file, purge_incomplete_runs, append_run_started_f, write_run_outputs_and_mark_done_f, mark_failed_f
+from baqaro.emulation.writing_helpers import done_sobol_indices, plan_sobol_indices, SOBOL_INDEX_UNKNOWN, write_local_bounds
 
 
 
+
+
+def await_row_reply(from_writer, run_id: str, parked: dict, timeout: float) -> int:
+    """Block until the writer's ("ROW", run_id, row) reply arrives; return the row.
+
+    Polls in <=1 s slices so a Ctrl-C stays responsive, parking out-of-order
+    replies in ``parked`` for a later call. Gives up only once ``timeout``
+    seconds have genuinely elapsed.
+
+    An empty poll is NOT a timeout. This used to read
+
+        except Exception:
+            raise RuntimeError("Writer timeout waiting for ROW reply")
+
+    which caught the ``queue.Empty`` raised by the 1 s poll and re-raised it as
+    the fatal timeout, so the effective ROW-reply deadline was **1 second** no
+    matter what BAQARO_WRITER_TIMEOUT said, and the deadline/remaining
+    scaffolding below was dead code. Any sub-second writer hiccup (a flush of a
+    grown file, Lustre latency, the writer descheduled behind N compute-bound
+    workers) therefore orphaned a row at status=0; the next batch's resume
+    purged it, which drifted that chunk's Sobol count and permanently shrank the
+    pooled intersection. Measured on the ADAF global run (2026-10-16): one array
+    task lost 626 of 2048 rows this way while its siblings lost 0-5, and the
+    4096-point global set pooled to 3114.
+    """
+    if run_id in parked:
+        return parked.pop(run_id)
+    deadline = time.time() + timeout
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0.0:
+            raise RuntimeError(
+                f"Writer timeout waiting for ROW reply after {timeout:.0f}s"
+            )
+        try:
+            tag, rid_back, row = from_writer.get(timeout=min(remaining, 1.0))
+        except queue.Empty:
+            continue          # nothing yet -- keep waiting until the deadline
+        if tag != "ROW":
+            raise RuntimeError(f"Unexpected writer tag: {tag}")
+        if rid_back == run_id:
+            return row
+        parked[rid_back] = row    # out-of-order: park for later
 
 
 def writer_loop(path_file: str, start_q: mp.Queue, work_q: mp.Queue, from_writer: mp.Queue):
@@ -43,7 +87,7 @@ def writer_loop(path_file: str, start_q: mp.Queue, work_q: mp.Queue, from_writer
     Single-writer process. Only this process touches HDF5.
 
     Two-queue PRIORITY protocol (the fix for residual START starvation):
-      - ``start_q`` carries ("START", run_id, params, design) and is drained
+      - ``start_q`` carries ("START", run_id, params, design[, sobol_index]) and is drained
         FIRST and completely on every loop iteration. A START append is cheap;
         replying ("ROW", run_id, row) promptly keeps the main loop (which blocks
         on each row before submitting compute) from ever waiting behind a burst
@@ -82,10 +126,16 @@ def writer_loop(path_file: str, start_q: mp.Queue, work_q: mp.Queue, from_writer
             nonlocal ops_since_flush
             while True:
                 try:
-                    _, run_id, params, design = start_q.get_nowait()
+                    msg = start_q.get_nowait()
                 except queue.Empty:
                     return
-                row = append_run_started_f(f, run_id, params, design=design, flush=False)
+                # ("START", run_id, params, design[, sobol_index]) -- the 5th
+                # field is the row's Sobol index (bookkeeping, never hashed);
+                # a 4-tuple from an older caller records it as unknown.
+                _, run_id, params, design = msg[:4]
+                sobol_index = int(msg[4]) if len(msg) > 4 else SOBOL_INDEX_UNKNOWN
+                row = append_run_started_f(f, run_id, params, design=design,
+                                           flush=False, sobol_index=sobol_index)
                 from_writer.put(("ROW", run_id, row))
                 ops_since_flush += 1
                 _maybe_flush()
@@ -172,6 +222,80 @@ def worker_task(params: np.ndarray, design: str, run_id: str, row: int):
 def _design_tag(design: str, local_bounds: dict | None) -> str:
     return "local_box" if local_bounds is not None else design
 
+def _resume_plan(path_file: str, design_tag: str, n_new: int, *, append: bool, overwrite: bool):
+    """Decide which Sobol indices this batch computes. ONE place for both runners.
+
+    Returns ``(indices, n_skip, cand_index)``:
+      * ``indices`` -- explicit indices to generate (hole-filling), or None to
+        use the legacy ``n_skip`` slice;
+      * ``n_skip``  -- the legacy count (0 when ``indices`` is used);
+      * ``cand_index`` -- the Sobol index of each candidate, in generation
+        order, to be recorded on its row.
+
+    Purges incomplete rows first (as before). Then, if the file records Sobol
+    indices for every DONE row of this design, the batch is the lowest ``n_new``
+    indices NOT yet done -- so rows lost to a writer timeout, a node death or a
+    walltime kill are regenerated first and the chunk re-converges with its
+    siblings, instead of ``n_skip = n_done`` silently skipping past the holes
+    forever (the undercount that pooled the ADAF global set to 3114/4096). A file from before the column existed has
+    -1 indices and keeps the exact old behaviour.
+    """
+    indices = None
+    n_skip = 0
+    continuing = (append and design_tag in ("global_sobol", "local_box")
+                  and os.path.exists(path_file) and not overwrite)
+
+    # BAQARO_SOBOL_START_INDEX: compute exactly [start, start + n_new) instead of
+    # planning from the file. For a batch that must run in PARALLEL with the one
+    # it would otherwise resume from (written to its own file via
+    # BAQARO_TRAINING_PATH_SUFFIX, merged afterwards). The indices are still
+    # recorded per row, so the merged file is indistinguishable from the chained
+    # outcome and the contiguity check in merge_training_parts can prove it.
+    _start = os.environ.get("BAQARO_SOBOL_START_INDEX")
+    if _start is not None and design_tag in ("global_sobol", "local_box"):
+        start = int(_start)
+        if start < 0:
+            raise ValueError(f"BAQARO_SOBOL_START_INDEX must be >= 0, got {start}")
+        if os.path.exists(path_file) and not overwrite:
+            purge_incomplete_runs(path_file)
+            done = done_sobol_indices(path_file, design_tag)
+            if done is not None and done.size:
+                overlap = done[(done >= start) & (done < start + int(n_new))]
+                if overlap.size:
+                    print(f"[WARN] BAQARO_SOBOL_START_INDEX={start}: {overlap.size} of the planned "
+                          f"indices are already DONE in this file (run_id dedup will skip them)")
+        indices = np.arange(start, start + int(n_new), dtype=np.int64)
+        print(f"✓ BAQARO_SOBOL_START_INDEX={start}: this batch = {design_tag} indices "
+              f"[{start}, {start + int(n_new)}) (explicit; not planned from the file)")
+        return indices, 0, indices
+
+    if continuing:
+        purge_incomplete_runs(path_file)
+        done = done_sobol_indices(path_file, design_tag)
+        if done is None:
+            # legacy file: count-based continuation, unchanged
+            with h5py.File(path_file, "r") as f:
+                if "runs/design" in f and "runs/status" in f:
+                    designs = f["runs/design"][...].astype(str)
+                    statuses = f["runs/status"][...]
+                    n_skip = int(((designs == design_tag) & (statuses == 1)).sum())
+            print(f"✓ Found {n_skip} COMPLETED {design_tag} runs (no Sobol-index record): "
+                  f"count-based continuation, will skip them in sequence")
+        else:
+            indices = plan_sobol_indices(done, n_new)
+            n_holes = int((indices < (done.max() + 1 if done.size else 0)).sum())
+            print(f"✓ Found {done.size} COMPLETED {design_tag} runs with Sobol-index record: "
+                  f"this batch = {indices.size} indices "
+                  f"({n_holes} filling holes below {int(done.max()) + 1 if done.size else 0}, "
+                  f"{indices.size - n_holes} continuing"
+                  + (f"; range [{indices.min()}, {indices.max()}]" if indices.size else "") + ")")
+    if indices is not None:
+        cand_index = indices
+    else:
+        cand_index = np.arange(n_skip, n_skip + int(n_new), dtype=np.int64)
+    return indices, n_skip, cand_index
+
+
 def _generate_candidates(
     n_new: int,
     num_parameters: int,
@@ -179,6 +303,7 @@ def _generate_candidates(
     rng: np.random.Generator | None,
     local_bounds: dict | None,
     n_skip: int = 0,
+    indices=None,
 ) -> tuple[np.ndarray, list]:
     """
     Uses your Sobol sampler. If local_bounds is provided, sample within that box;
@@ -191,14 +316,17 @@ def _generate_candidates(
         rng: Random number generator
         local_bounds: If provided, use these ranges instead of param_dict
         n_skip: Number of Sobol points to skip (for continuing sequence)
+        indices: Explicit Sobol indices to generate (hole-filling resume);
+                 overrides n_new/n_skip. See create_emulation_parameters_sobol.
     
     Returns:
         candidates: array of shape (n_new, num_parameters)
         param_names: list of parameter names
     """
     bounds = local_bounds if local_bounds is not None else param_dict
-    print(f"DEBUG: Calling create_emulation_parameters_sobol with n_new={n_new}, n_skip={n_skip}, bounds={list(bounds.keys())}", flush=True)
-    result = create_emulation_parameters_sobol(n_new, num_parameters, bounds, rng=rng, n_skip=n_skip)
+    print(f"DEBUG: Calling create_emulation_parameters_sobol with n_new={n_new}, n_skip={n_skip}, "
+          f"indices={'None' if indices is None else len(indices)}, bounds={list(bounds.keys())}", flush=True)
+    result = create_emulation_parameters_sobol(n_new, num_parameters, bounds, rng=rng, n_skip=n_skip, indices=indices)
     print(f"DEBUG: create_emulation_parameters_sobol returned, unpacking...", flush=True)
     return result
 
@@ -270,25 +398,20 @@ def run_training_batch(
                 )
 
     design_tag = _design_tag(design, local_bounds)
+    if local_bounds is not None:
+        write_local_bounds(path_file, local_bounds)   # schema/local_bounds_json (review H3)
 
-    # Auto-detect how many Sobol points to skip for proper continuation.
-    # Purge incomplete/failed rows first, then skip all DONE runs to
-    # continue the Sobol sequence with genuinely new points.
-    n_skip = 0
-    if append and design_tag in ("global_sobol", "local_box") and os.path.exists(path_file) and not overwrite:
-        purge_incomplete_runs(path_file)
-        with h5py.File(path_file, "r") as f:
-            if "runs/design" in f and "runs/status" in f:
-                designs = f["runs/design"][...].astype(str)
-                statuses = f["runs/status"][...]
-                n_done = int(((designs == design_tag) & (statuses == 1)).sum())
-                n_skip = n_done
-                print(f"✓ Found {n_skip} COMPLETED {design_tag} runs, will skip them in sequence")
+    # Which Sobol indices this batch computes (hole-filling resume; purges
+    # incomplete rows first). See _resume_plan.
+    indices, n_skip, cand_index = _resume_plan(path_file, design_tag, n_new,
+                                               append=append, overwrite=overwrite)
 
     # Time: candidate generation
     t_gen_start = time.time()
-    candidates, param_names = _generate_candidates(n_new, num_parameters, param_dict, rng, local_bounds, n_skip=n_skip)
+    candidates, param_names = _generate_candidates(n_new, num_parameters, param_dict, rng, local_bounds,
+                                                   n_skip=n_skip, indices=indices)
     t_gen = time.time() - t_gen_start
+    assert len(candidates) == len(cand_index), (len(candidates), len(cand_index))
     print(f"✓ Generated {len(candidates)} candidates in {t_gen:.3f}s")
     print(f"  - Parameters: {param_names}")
     print(f"  - design: {design_tag}")
@@ -337,7 +460,8 @@ def run_training_batch(
         # Time: append started
         print(f"DEBUG: [{idx+1:3d}/{n_new}] Appending run_started to HDF5...", flush=True)
         t_append_start = time.time()
-        row = append_run_started(path_file, run_id, params, design=design_tag)
+        row = append_run_started(path_file, run_id, params, design=design_tag,
+                                 sobol_index=int(cand_index[idx]))
         t_append = time.time() - t_append_start
         print(f"DEBUG: [{idx+1:3d}/{n_new}] Appended row={row}, took {t_append:.3f}s", flush=True)
         existing.add(run_id)
@@ -486,25 +610,20 @@ def run_training_batch_parallel(
                 )
 
     design_tag = _design_tag(design, local_bounds)
+    if local_bounds is not None:
+        write_local_bounds(path_file, local_bounds)   # schema/local_bounds_json (review H3)
 
-    # Auto-detect how many Sobol points to skip for proper continuation.
-    # Purge incomplete/failed rows first, then skip all DONE runs to
-    # continue the Sobol sequence with genuinely new points.
-    n_skip = 0
-    if append and design_tag in ("global_sobol", "local_box") and os.path.exists(path_file) and not overwrite:
-        purge_incomplete_runs(path_file)
-        with h5py.File(path_file, "r") as f:
-            if "runs/design" in f and "runs/status" in f:
-                designs = f["runs/design"][...].astype(str)
-                statuses = f["runs/status"][...]
-                n_done = int(((designs == design_tag) & (statuses == 1)).sum())
-                n_skip = n_done
-                print(f"✓ Found {n_skip} COMPLETED {design_tag} runs, will skip them in sequence")
+    # Which Sobol indices this batch computes (hole-filling resume; purges
+    # incomplete rows first). See _resume_plan.
+    indices, n_skip, cand_index = _resume_plan(path_file, design_tag, n_new,
+                                               append=append, overwrite=overwrite)
 
     # Time: candidate generation
     t_gen_start = time.time()
-    candidates, param_names = _generate_candidates(n_new, num_parameters, param_dict, rng, local_bounds, n_skip=n_skip)
+    candidates, param_names = _generate_candidates(n_new, num_parameters, param_dict, rng, local_bounds,
+                                                   n_skip=n_skip, indices=indices)
     t_gen = time.time() - t_gen_start
+    assert len(candidates) == len(cand_index), (len(candidates), len(cand_index))
     print(f"✓ Generated {len(candidates)} candidates in {t_gen:.3f}s")
     print(f"  - Parameters: {param_names}")
     print(f"  - design: {design_tag}")
@@ -609,22 +728,7 @@ def run_training_batch_parallel(
         """Read ROW replies until we find the one for run_id.
         Parks out-of-order replies so they are not lost.
         """
-        if run_id in _parked_rows:
-            return _parked_rows.pop(run_id)
-        deadline = time.time() + _WRITER_TIMEOUT
-        while True:
-            remaining = max(deadline - time.time(), 0.0)
-            if remaining == 0.0:
-                raise RuntimeError("Writer timeout waiting for ROW reply")
-            try:
-                tag, rid_back, row = from_writer.get(timeout=min(remaining, 1.0))
-            except Exception:
-                raise RuntimeError("Writer timeout waiting for ROW reply")
-            if tag != "ROW":
-                raise RuntimeError(f"Unexpected writer tag: {tag}")
-            if rid_back == run_id:
-                return row
-            _parked_rows[rid_back] = row  # out-of-order: park for later
+        return await_row_reply(from_writer, run_id, _parked_rows, _WRITER_TIMEOUT)
 
     def drain_completed():
         nonlocal accepted, failed
@@ -705,8 +809,9 @@ def run_training_batch_parallel(
                 else:
                     time.sleep(0.05)
 
-            # append STARTED row via writer (priority queue → prompt ROW reply)
-            start_q.put(("START", run_id, params, design_tag))
+            # append STARTED row via writer (priority queue → prompt ROW reply);
+            # the Sobol index rides along as row bookkeeping (never hashed).
+            start_q.put(("START", run_id, params, design_tag, int(cand_index[idx])))
             try:
                 row = _get_row_for(run_id)
             except Exception as e:

@@ -16,12 +16,12 @@ env-driven) for the QHMF and reads the cached direct .npz for the measurement.
 
 Run (point at the multinode full-cat run + its direct .npz). The env must match
 the run the CACHES were measured on — `cache_provenance.verify_cache` prints the
-source and refuses a subsample source. For the adopted ck22final fiducial the
-caches on disk are `qcc_ck22final_v1` / `multinode_root144_v4` / full-catalogue,
-and the growth-cap and f_eff tokens are already the zero-env defaults:
+source and refuses a subsample source. For the adopted fiducial the
+caches on disk are `qcclfz7_adaf003_K22_v1` / `multinode_root144_v4` / full-catalogue,
+and the growth-cap, f_eff, ADAF and merger-tree tokens are already the zero-env defaults:
 
   env BAQARO_USE_SUBSAMPLE=0 BAQARO_SUBSET_TAG=multinode_root144_v4 \\
-      BAQARO_BESTFIT_NAME=qcc_ck22final_v1 BAQARO_NOTES_FILE= \\
+      BAQARO_BESTFIT_NAME=qcclfz7_adaf003_K22_v1 BAQARO_NOTES_FILE= \\
       BAQARO_SAVE_FIGS=1 BAQARO_HEADLESS=1 \\
       python -m baqaro.clustering_direct.plot_compare_direct_vs_qhmf
 

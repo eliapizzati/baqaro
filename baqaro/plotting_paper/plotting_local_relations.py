@@ -8,7 +8,7 @@ PAPER FIGURE: local (z=0) black-hole scaling relations — single 2-panel figure
   * RIGHT (``local M_BH-M_*``): model halo -> M_*,gal via UniverseMachine
     (Behroozi+18) with M_BH from the run, as a weighted 2D density + median /
     16-84% envelope, over Graham&Sahu23 (+ Huško26 binned median + RV15 / KH13
-    fits).
+    / Greene+20 fits).
 
 Saved as one figure ``local_relations`` — the z=0 companion to the cosmic
 ``cosmic_bhmd`` 2-panel (same side-by-side layout, shared model accent colour).
@@ -27,7 +27,6 @@ the UniverseMachine conversion) are imported unchanged from their
 """
 
 import os
-import re
 
 import numpy as np
 import h5py
@@ -42,7 +41,7 @@ from baqaro.plotting_paper.fiducial_data import (
     path_file,
     path_out,
     boxsize,
-    name_file,
+    run_identity,
     load_simulation_metadata,
     mass_function_auto,
     snapshot_index_for_redshift,
@@ -59,7 +58,7 @@ from baqaro.plotting_common.local_relation_helpers import (
     _eval_fit_mstar,
 )
 from baqaro.obs_data.m_sigma_m_star_obs_data import (
-    RV15_MMSTAR, KH13_MBULGE,
+    RV15_MMSTAR, KH13_MBULGE, GSH20_MMSTAR_ALL,
 )
 
 from baqaro.plotting_paper import plot_config
@@ -93,16 +92,22 @@ def _variant_path(suffix_tag, legacy_tag=None):
     the notes_file slot, just before `_bestfit_`, and tau-zero was spelled
     `tauzero`.
 
-    Try the current form first, then the legacy one.
+    Try the current form first, then the legacy one. Both are identities of the
+    population run (``run_identity``) and their paths come from its methods
+    (bounded names, pre-rule files resolved; utils/run_identity.py).
     """
-    nf_new = f"{name_file}_{suffix_tag}"
-    p_new = os.path.join(path_out, "evolution", f"bh_evolution_{nf_new}.hdf5")
+    new = run_identity.replace(physics_suffix=f"_{suffix_tag}")
+    p_new = new.forward_run_file(path_out)
     if os.path.exists(p_new):
-        return nf_new, p_new, True
+        return new.name_file, p_new, True
+    # legacy: the variant tag appended to the notes token (just before `_bestfit_`);
+    # only defined for a run with a bestfit token
     tag = legacy_tag or suffix_tag
-    nf_old = re.sub(r"_bestfit_", f"_{tag}_bestfit_", name_file, count=1)
-    p_old = os.path.join(path_out, "evolution", f"bh_evolution_{nf_old}.hdf5")
-    return nf_old, p_old, (nf_old != name_file) and os.path.exists(p_old)
+    if not run_identity.bestfit_name:
+        return run_identity.name_file, path_file, False
+    old = run_identity.replace(notes_file=f"{run_identity.notes_file}_{tag}" if run_identity.notes_file else tag)
+    p_old = old.forward_run_file(path_out)
+    return old.name_file, p_old, os.path.exists(p_old)
 
 name_file_no_mergers, path_file_no_mergers, _has_no_mergers_init = _variant_path("nomerge")
 name_file_tauc0,      path_file_tauc0,      _has_tauc0_init      = _variant_path("tau0", legacy_tag="tauzero")
@@ -287,6 +292,18 @@ _h_kh_band  = axR.fill_between(_xs, _kh_y - _kh_s, _kh_y + _kh_s,
 _h_rv_line, = axR.plot(_xs, _rv_y, color=_RV_COLOR, ls="--", lw=1.4, alpha=0.9, zorder=3)
 _h_rv_band  = axR.fill_between(_xs, _rv_y - _rv_s, _rv_y + _rv_s,
                                color=_RV_COLOR, alpha=0.22, zorder=1)
+# Greene, Strader & Ho 2020 all-galaxy M_BH-M_* fit (referee request): total
+# stellar mass, like the model's UniverseMachine M_*, so it is the like-for-like
+# reference (K&H13 is M_bulge). Its 0.81-dex scatter would swamp the panel, so
+# its band is drawn fainter than the other two.
+_gsh_y = _eval_fit_mstar(_xs, GSH20_MMSTAR_ALL);  _gsh_s = GSH20_MMSTAR_ALL["scatter_dex"]
+_GSH_COLOR = "#2a7f62"  # muted green, distinct from the grey K&H / R&V pair
+# Tight dash-dot (in units of lw): the default "-." cycle (~17 pt) is as long as
+# the legend handle, so it rendered there as a plain solid stub.
+_h_gsh_line, = axR.plot(_xs, _gsh_y, color=_GSH_COLOR, lw=1.6, alpha=0.95, zorder=4,
+                        dashes=(3.0, 1.5, 1.0, 1.5))
+_h_gsh_band  = axR.fill_between(_xs, _gsh_y - _gsh_s, _gsh_y + _gsh_s,
+                                color=_GSH_COLOR, alpha=0.10, zorder=1)
 
 axR.set_xlim(*MM_XLIM)
 axR.set_ylim(*MM_YLIM)
@@ -311,12 +328,14 @@ for h_, l_ in zip(_handles, _labels):
     _seen.add(lab)
     _h_other.append(h_); _l_other.append(lab)
 
-# Legend order: Model → K&H → R&V → all G&S/Huško auto-handles.
+# Legend order: Model → K&H → Greene+20 → R&V → all G&S/Huško auto-handles.
 _h_keep = [(_h_model_line, _h_model_band),
            (_h_kh_line, _h_kh_band),
+           (_h_gsh_line, _h_gsh_band),
            (_h_rv_line, _h_rv_band)] + _h_other
 _l_keep = [r"BAQARO ($M_{\star,\rm gal}$ from UM; $\pm 1\sigma$)",
            r"K&H13 bulge ($\pm 1\sigma$)",
+           r"Greene+20 all galaxies ($\pm 1\sigma$)",
            r"R&V15 ($\pm 1\sigma$)"] + _l_other
 
 axR.legend(_h_keep, _l_keep, loc="upper left", ncol=1,

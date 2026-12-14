@@ -12,7 +12,7 @@ Produces up to four figures (``BAQARO_PLOT_FLAGS`` selects a subset):
   ``comparison_qlf`` / ``comparison_bhmf`` / ``comparison_cerdf`` / ``comparison_corr``.
 
 DATA — chains + emulators come from the MCMC fiducial (the adopted fiducial's
-``ck22final_100k`` chains on the ``clean_z0_g6.21_K22_final_smooth`` emulators).
+``adaf003lfz7_100k`` chains on the ``adaf003_z0_g6.21_K22_smooth`` emulators).
 ``fiducial_data`` is imported FIRST so
 it pins ``BAQARO_*`` (incl. ``BAQARO_NOTES_FILE_EMULATION`` / ``BAQARO_MCMC_NOTES``)
 before ``comparison_config`` reads the environment — so ``comparison_config``'s
@@ -188,7 +188,8 @@ if PLOT_FLAGS["qlf"]:
         "6.0": [(data_z6_UV_Schindler, "s")],
         "7.0": [(data_z7_UV_Wang, "s"), (data_z7_UV_Matsuoka, "s")],
     }
-    _lrd_markers = {"Greene+24": "p", "Matthee+24": "h"}
+    # JWST sets as ordinary points, no upper-limit arrows — same as qlf_individual.
+    _lrd_markers = {"Greene+26": "p", "Umeda+26": "D", "Matthee+24": "h"}
     _OPEN = dict(mfc="none", mec="0.35", mew=1.0)
     _FILL = dict(mfc="0.7", mec="0.35", mew=0.8)
     _WHITE = dict(mfc="white", mec="0.35", mew=1.5)
@@ -196,7 +197,8 @@ if PLOT_FLAGS["qlf"]:
         ("o", _FILL, "Shen+20 (bolometric)"),
         ("s", _OPEN, "Kulkarni+19, Niida+20, Schindler+23, Wang+19, Matsuoka+23 (UV)"),
         ("X", _WHITE, "Bulichi+26 (JWST mid-IR)"),
-        ("p", _WHITE, "Greene+24 (JWST broad lines)"),
+        ("p", _WHITE, "Greene+26 (JWST LRDs)"),
+        ("D", _WHITE, "Umeda+26 (JWST LRDs)"),
         ("h", _WHITE, "Matthee+24 (JWST broad lines)"),
     ]
     for i, (key, z, ax) in enumerate(zip(keys_grid, redshift_keys_grid, axs_grid)):
@@ -233,8 +235,8 @@ if PLOT_FLAGS["qlf"]:
                         c=OBS_COLOR, mec=OBS_COLOR, marker=uv_mk, alpha=0.4,
                         capsize=2, elinewidth=0.8, fillstyle="none",
                         linestyle="none", markersize=4, zorder=2)
-        # ---- JWST LRDs: UPPER LIMITS in L_bol (leftward 0.5-dex arrows), marker
-        # SHAPE keyed by survey — same convention as qlf_individual. ----
+        # ---- JWST broad-line AGN / LRDs: marker SHAPE keyed by survey — same
+        # convention as qlf_individual. ----
         if key in lrd_qlf_data:
             for lrd in lrd_qlf_data[key]:
                 mk = next((m for surv, m in _lrd_markers.items()
@@ -244,12 +246,6 @@ if PLOT_FLAGS["qlf"]:
                             ecolor=OBS_COLOR, alpha=0.4, color="white",
                             mec=OBS_COLOR, markeredgewidth=1.5,
                             linestyle="none", zorder=6)
-                for xi, yi in zip(np.atleast_1d(lrd.x), np.atleast_1d(lrd.data)):
-                    ax.annotate("", xy=(xi - 0.5, yi), xytext=(xi, yi), zorder=6,
-                                arrowprops=dict(arrowstyle="->", color=OBS_COLOR,
-                                                lw=1.2, alpha=0.4,
-                                                mutation_scale=11,
-                                                shrinkA=0, shrinkB=0))
         # ---- Bulichi+26 mid-IR AGN (marker "X", same shape as qlf_individual) ----
         if key in bulichi_qlf_data:
             bul = bulichi_qlf_data[key]

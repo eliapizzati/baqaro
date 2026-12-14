@@ -110,6 +110,50 @@ def get_madau_efficiency_epsilon(etas, rad_efficiency=0.1):
     return np.clip(eps, 0.0, 0.999)
 
 
+def effective_efficiency(etas, rad_efficiency=0.1, rad_efficiency_model="madau+", adaf_eta_crit=0.0):
+    """The radiative efficiency the engines use, in the growth AND the light.
+
+    ``eps_model`` is the madau+ fit or the constant ``rad_efficiency``; with
+    ``adaf_eta_crit > 0`` it is multiplied by ``min(1, eta/eta_crit)`` (Habouzit+22
+    after Churazov+05: a radiatively inefficient flow below eta_crit). The same
+    quantity enters ``(1 - eps)`` in the mass budget and ``eps/eps_base`` in L_bol,
+    so the energy bookkeeping is one law (2026-10-13; the first implementation
+    applied the ADAF factor to the light only, Habouzit's post-processing
+    convention). Defaults reproduce ``get_madau_efficiency_epsilon`` exactly; the
+    constant model without ADAF returns the scalar ``rad_efficiency``.
+    """
+    if rad_efficiency_model == "madau+":
+        eps = get_madau_efficiency_epsilon(etas, rad_efficiency)
+    elif rad_efficiency_model == "constant":
+        if adaf_eta_crit <= 0.0:
+            return rad_efficiency
+        eps = np.full(np.shape(etas), rad_efficiency, dtype=np.result_type(np.asarray(etas), np.float32))
+    else:
+        raise ValueError(f"Unknown rad_efficiency_model: {rad_efficiency_model}")
+    if adaf_eta_crit > 0.0:
+        # keep the caller's dtype (the reference engine works in float32 in places):
+        # above eta_crit the factor is exactly 1.0, so eps is bit-identical to the plain law.
+        eps = eps * np.minimum(1.0, np.asarray(etas) / adaf_eta_crit)
+    return eps
+
+
+def apply_adaf_luminosity(L_bols, etas, adaf_eta_crit):
+    """Rescale a luminosity for the ADAF regime, IN PLACE: ``L *= eta/eta_crit``
+    below ``eta_crit`` (Habouzit+22 Sec. 2.2 after Churazov+05), unchanged above.
+
+    The engines do NOT call this: they apply the regime themselves, through
+    ``effective_efficiency`` in the mass budget and the light alike (the
+    ``consistent`` budget) or on the light only (the ``wind`` budget, the
+    fiducial's). It serves where the mass is held fixed by construction and in
+    tests. ``adaf_eta_crit <= 0`` is a no-op. ``L_bols`` and ``etas`` may be 1D
+    or 2D with the same shape.
+    """
+    if adaf_eta_crit > 0.0:
+        low = etas < adaf_eta_crit
+        L_bols[low] *= etas[low] / adaf_eta_crit
+    return L_bols
+
+
 # ==============================================================================
 # CORE: Single-snapshot evolution (one chunk of halos)
 # ==============================================================================
@@ -117,7 +161,8 @@ def get_madau_efficiency_epsilon(etas, rad_efficiency=0.1):
 def process_evolution(transfer_function, n_steps, M_BHs, erdf, growth_const,
                       rad_efficiency, size, rng, log_halo_rates_array,
                       rad_efficiency_model, print_times=False,
-                      growth_max=50.0, madau_feff_correction=False):
+                      growth_max=50.0, madau_feff_correction=False,
+                      adaf_eta_crit=0.0):
     """Evolve a chunk of BH masses over one snapshot interval.
 
     This is the inner workhorse — called directly (single-process) or by
@@ -199,22 +244,23 @@ def process_evolution(transfer_function, n_steps, M_BHs, erdf, growth_const,
         else:
             eta_growth = eta_med
 
-        if rad_efficiency_model == "constant":
+        if rad_efficiency_model == "constant" and adaf_eta_crit <= 0.0:
             growth_sum = eta_growth * growth_const
             eps_last = rad_efficiency
 
-        elif rad_efficiency_model == "madau+":
+        elif rad_efficiency_model in ("constant", "madau+"):
             # eps evaluated at the MEDIAN eta — consistent with the fast
             # kernel and with the f_eff definition (f_eff multiplies the
             # exact (1 - eps(median)) prefactor; see madau_feff.py).
-            eps_med = get_madau_efficiency_epsilon(eta_med, rad_efficiency)
+            eps_med = effective_efficiency(eta_med, rad_efficiency, rad_efficiency_model, adaf_eta_crit)
             correction = (1.0 - eps_med) / (1.0 - rad_efficiency)
             growth_sum = eta_growth * correction * growth_const
             if madau_feff_correction:
                 from .madau_feff import feff_per_halo
                 sig_for_feff = sigmas if np.ndim(sigmas) else float(sigmas)
                 growth_sum = growth_sum * feff_per_halo(
-                    mus, sig_for_feff, rad_efficiency)
+                    mus, sig_for_feff, rad_efficiency,
+                    model=rad_efficiency_model, adaf_eta_crit=adaf_eta_crit)
 
         else:
             raise ValueError(f"Unknown model: {rad_efficiency_model}")
@@ -227,10 +273,7 @@ def process_evolution(transfer_function, n_steps, M_BHs, erdf, growth_const,
         Z_lbol = rng.standard_normal(size).astype(np.float32)
         etas_last = np.exp((mus + sigmas * Z_lbol) * LN_10)
 
-        if rad_efficiency_model == "madau+":
-            eps_last = get_madau_efficiency_epsilon(etas_last, rad_efficiency)
-        else:
-            eps_last = rad_efficiency
+        eps_last = effective_efficiency(etas_last, rad_efficiency, rad_efficiency_model, adaf_eta_crit)
 
         log_csi = nc.log_csi
         factor = (eps_last / rad_efficiency) * (10**log_csi)
@@ -266,13 +309,15 @@ def process_evolution(transfer_function, n_steps, M_BHs, erdf, growth_const,
 
         etas_last = etas[:, -1]
 
-        if rad_efficiency_model == "constant":
+        if rad_efficiency_model == "constant" and adaf_eta_crit <= 0.0:
             etas_sum = np.sum(etas, axis=1)
             growth_sum = etas_sum * growth_const
             eps_last = rad_efficiency
 
-        elif rad_efficiency_model == "madau+":
-            eps_all = get_madau_efficiency_epsilon(etas, rad_efficiency)
+        elif rad_efficiency_model in ("constant", "madau+"):
+            # eps(eta) per sub-step (madau+ and/or the ADAF factor), in the growth
+            # and, through eps_last, in the luminosity.
+            eps_all = effective_efficiency(etas, rad_efficiency, rad_efficiency_model, adaf_eta_crit)
             correction = (1.0 - eps_all) / (1.0 - rad_efficiency)
             growth_sum = np.sum(etas * correction, axis=1) * growth_const
             eps_last = eps_all[:, -1]
@@ -295,12 +340,12 @@ def process_evolution(transfer_function, n_steps, M_BHs, erdf, growth_const,
         Z_last = rng.standard_normal(size).astype(np.float32)
         etas_last = np.exp((mus + sigmas * Z_last) * LN_10)
 
-        if rad_efficiency_model == "constant":
+        if rad_efficiency_model == "constant" and adaf_eta_crit <= 0.0:
             eff_eta_last = etas_last
             eps_last = rad_efficiency
 
-        elif rad_efficiency_model == "madau+":
-            eps_last = get_madau_efficiency_epsilon(etas_last, rad_efficiency)
+        elif rad_efficiency_model in ("constant", "madau+"):
+            eps_last = effective_efficiency(etas_last, rad_efficiency, rad_efficiency_model, adaf_eta_crit)
             correction = (1.0 - eps_last) / (1.0 - rad_efficiency)
             eff_eta_last = etas_last * correction
 
@@ -309,9 +354,9 @@ def process_evolution(transfer_function, n_steps, M_BHs, erdf, growth_const,
         # --- History (n_steps - 1): transfer function lookup ---
         # For Madau+, remap mu to effective mu (accounting for median
         # efficiency correction) before the table lookup.
-        if rad_efficiency_model == "madau+":
+        if rad_efficiency_model == "madau+" or adaf_eta_crit > 0.0:
             median_eta = np.power(10.0, mus)
-            eps_med = get_madau_efficiency_epsilon(median_eta, rad_efficiency)
+            eps_med = effective_efficiency(median_eta, rad_efficiency, rad_efficiency_model, adaf_eta_crit)
             correction_med = (1.0 - eps_med) / (1.0 - rad_efficiency)
             median_eff_eta = median_eta * correction_med
             # f_eff correction: scale the table-history mean by
@@ -321,7 +366,8 @@ def process_evolution(transfer_function, n_steps, M_BHs, erdf, growth_const,
                 from .madau_feff import feff_per_halo
                 sig_for_feff = sigmas if np.ndim(sigmas) else float(sigmas)
                 median_eff_eta = median_eff_eta * feff_per_halo(
-                    mus, sig_for_feff, rad_efficiency)
+                    mus, sig_for_feff, rad_efficiency,
+                    model=rad_efficiency_model, adaf_eta_crit=adaf_eta_crit)
             mus_eff = np.log10(median_eff_eta)
             sigmas_eff = sigmas
         else:
@@ -369,7 +415,7 @@ def process_evolution(transfer_function, n_steps, M_BHs, erdf, growth_const,
     # L_bol = M_BH * eta_last * (eps_last / eps_base) * 10^log_csi
     log_csi = nc.log_csi
     factor = (eps_last / rad_efficiency) * (10**log_csi)
-    L_bols = M_BHs * etas_last * factor
+    L_bols = M_BHs * etas_last * factor   # eps_last already carries the ADAF factor
 
     np.clip(L_bols, None, 1e20, out=L_bols)
 
@@ -388,7 +434,7 @@ def evolve_BHs(transfer_function, M_BHs, delta_t, erdf,
                log_halo_rates_array=None, rad_efficiency_model="constant",
                parallelize=True, num_workers=None, backend="threading",
                print_info=False, growth_max=50.0, madau_feff_correction=None,
-               **kwargs):
+               adaf_eta_crit=0.0, **kwargs):
     """Evolve BH masses over one snapshot interval.
 
     Parameters
@@ -509,7 +555,7 @@ def evolve_BHs(transfer_function, M_BHs, delta_t, erdf,
         rngs_local = erdf.rng.spawn(num_workers)
 
         results = Parallel(n_jobs=num_workers, backend=backend)(
-            delayed(process_evolution)(transfer_function, n_steps, M_BH_chunk, erdf, growth_const, rad_efficiency, size_chunk, rng_local, log_halo_rates_chunk, rad_efficiency_model, growth_max=growth_max, madau_feff_correction=feff_on)
+            delayed(process_evolution)(transfer_function, n_steps, M_BH_chunk, erdf, growth_const, rad_efficiency, size_chunk, rng_local, log_halo_rates_chunk, rad_efficiency_model, growth_max=growth_max, madau_feff_correction=feff_on, adaf_eta_crit=adaf_eta_crit)
             for M_BH_chunk, size_chunk, rng_local, log_halo_rates_chunk in zip(MBHs_chunks, size_chunks, rngs_local, log_halo_rates_chunks)
         )
         M_BHs_list, L_bols_list = zip(*results)
@@ -518,12 +564,104 @@ def evolve_BHs(transfer_function, M_BHs, delta_t, erdf,
         L_bols = np.concatenate(L_bols_list)
 
     else:
-        M_BHs, L_bols = process_evolution(transfer_function, n_steps, M_BHs, erdf, growth_const, rad_efficiency, size, erdf.rng, log_halo_rates_array, rad_efficiency_model, growth_max=growth_max, madau_feff_correction=feff_on)
+        M_BHs, L_bols = process_evolution(transfer_function, n_steps, M_BHs, erdf, growth_const, rad_efficiency, size, erdf.rng, log_halo_rates_array, rad_efficiency_model, growth_max=growth_max, madau_feff_correction=feff_on, adaf_eta_crit=adaf_eta_crit)
 
     if print_info:
         print("TIME TO EVOLVE BHs", time.time() - time_here)
 
     return M_BHs, L_bols
+
+
+# ==============================================================================
+# CAP REDISTRIBUTION ("clipboost"): same snapshot-end mass, no burst-then-freeze
+# ==============================================================================
+
+def _growth_per_step(eta, growth_const, rad_efficiency, rad_efficiency_model, adaf_eta_crit=0.0):
+    """Growth exponent contributed by one sub-step at Eddington ratio ``eta``.
+
+    Same expression as the engines: eta * (1 - eps(eta)) / (1 - eps_base) *
+    growth_const, with eps == eps_base for the "constant" model.
+    """
+    eta = np.asarray(eta, dtype=np.float64)
+    if rad_efficiency_model == "constant" and adaf_eta_crit <= 0.0:
+        return eta * growth_const
+    if rad_efficiency_model in ("constant", "madau+"):
+        eps = effective_efficiency(eta, rad_efficiency, rad_efficiency_model, adaf_eta_crit)
+        return eta * (1.0 - eps) / (1.0 - rad_efficiency) * growth_const
+    raise ValueError(f"Unknown model: {rad_efficiency_model}")
+
+
+def clipboost_ceiling(n_steps, growth_const, rad_efficiency, rad_efficiency_model,
+                      growth_max, cap_f, n_bisect=100, adaf_eta_crit=0.0):
+    """The clipboost ceiling C = cap_f * eta_c for one snapshot interval.
+
+    ``eta_c`` is the constant Eddington ratio that would give exactly the cap,
+    ``n_steps * dg(eta_c) = growth_max`` (dg increases with eta), i.e. the
+    steady rate that grows a BH by exp(growth_max) over the whole interval.
+    """
+    if cap_f < 1.0:
+        raise ValueError(f"cap_f must be >= 1 (got {cap_f}): below 1 the ceiling cannot reach the cap")
+    lo, hi = np.log(1e-12), np.log(1e12)
+    for _ in range(n_bisect):
+        mid = 0.5 * (lo + hi)
+        if n_steps * _growth_per_step(np.exp(mid), growth_const, rad_efficiency,
+                                      rad_efficiency_model, adaf_eta_crit) < growth_max:
+            lo = mid
+        else:
+            hi = mid
+    return cap_f * np.exp(hi)
+
+
+def clipboost_etas(etas_raw, growth_const, rad_efficiency, rad_efficiency_model,
+                   target, ceiling, n_bisect=100, adaf_eta_crit=0.0):
+    """Clip a snapshot interval's draws at ``ceiling`` and boost the rest ("clipboost").
+
+    For each row, returns ``eta_new_j = min(s * eta_raw_j, ceiling)`` with the
+    per-row factor ``s`` (a boost if > 1) solved by bisection so that
+    ``sum_j dg(eta_new_j) = target``. The engine calls this for every interval
+    that contains a draw above the ceiling or that hits the growth cap, with
+    ``target`` = the growth that interval has under the historical Option-B cap
+    (min(uncapped growth, growth_max)), so the snapshot-end mass is unchanged
+    while single-step spikes and the burst-then-freeze behaviour disappear.
+
+    Parameters
+    ----------
+    etas_raw : ndarray, shape (n_rows, n_steps)
+        Raw ERDF draws (time along axis 1).
+    growth_const, rad_efficiency, rad_efficiency_model :
+        As in the engines.
+    target : float or ndarray, shape (n_rows,)
+        Total growth exponent each row must reach; must be <= n_steps * dg(ceiling).
+    ceiling : float
+        From :func:`clipboost_ceiling`.
+
+    Returns
+    -------
+    etas_new : ndarray, shape (n_rows, n_steps)
+        Growth sums to ``target`` to bisection precision (callers pin the last
+        cumulative value so the snapshot-end mass is bit-identical).
+    """
+    etas_raw = np.asarray(etas_raw, dtype=np.float64)
+    n_rows, n_steps = etas_raw.shape
+    if n_rows == 0:
+        return etas_raw.copy()
+    target = np.broadcast_to(np.asarray(target, dtype=np.float64), (n_rows,))
+
+    def total(eta):
+        return _growth_per_step(eta, growth_const, rad_efficiency,
+                                rad_efficiency_model, adaf_eta_crit).sum(axis=-1)
+
+    # lo: every step far below the ceiling (sum ~ 0); hi: every step at the
+    # ceiling (sum = n_steps * dg(ceiling) >= growth_max >= target).
+    pos = np.where(etas_raw > 0, etas_raw, np.nan)
+    log_lo = np.log(ceiling) - np.log(np.nanmax(pos, axis=1)) - 70.0
+    log_hi = np.log(ceiling) - np.log(np.nanmin(pos, axis=1))
+    for _ in range(n_bisect):
+        mid = 0.5 * (log_lo + log_hi)
+        below = total(np.minimum(np.exp(mid)[:, None] * etas_raw, ceiling)) < target
+        log_lo = np.where(below, mid, log_lo)
+        log_hi = np.where(below, log_hi, mid)
+    return np.minimum(np.exp(log_hi)[:, None] * etas_raw, ceiling)
 
 
 # ==============================================================================
@@ -533,7 +671,9 @@ def evolve_BHs(transfer_function, M_BHs, delta_t, erdf,
 def process_evolution_full_history(transfer_function, n_steps, M_BHs, erdf,
                                    growth_const, rad_efficiency, size, rng,
                                    log_halo_rates_array, rad_efficiency_model,
-                                   print_times=False, growth_max=50.0):
+                                   print_times=False, growth_max=50.0,
+                                   cap_mode="freeze", cap_f=8.0, adaf_eta_crit=0.0,
+                                   adaf_mass_budget="consistent"):
     """Evolve a chunk of BHs and return full per-sub-step history.
 
     Unlike ``process_evolution`` which only returns the final mass and
@@ -546,7 +686,25 @@ def process_evolution_full_history(transfer_function, n_steps, M_BHs, erdf,
 
     Parameters
     ----------
-    (Same as process_evolution)
+    (Same as process_evolution, plus)
+    cap_mode : {"freeze", "clipboost"}
+        "freeze" (default, Option B, bit-identical to the historical engine): a
+        BH that hits the per-snapshot cap is frozen for the rest of the
+        interval (eta -> 0, L_bol -> 0). "clipboost": in every interval that
+        contains a draw above cap_f * eta_c (eta_c = the constant eta giving
+        exactly the cap over the interval) or that hits the cap, the draws are
+        clipped at that ceiling and boosted by one factor so the interval's
+        growth equals its Option-B growth (:func:`clipboost_etas`) -- no
+        single-step spikes, no freezing. The snapshot-END mass is identical in
+        both modes (bit for bit); all other intervals are untouched.
+    cap_f : float
+        Ceiling of the clipboost mode in units of eta_c (default 8).
+    adaf_eta_crit, adaf_mass_budget : float, {"consistent", "wind"}
+        ADAF regime (Habouzit+22) below ``adaf_eta_crit`` (0 = off). "consistent"
+        puts eps_eff = eps * min(1, eta/eta_crit) in the mass budget AND the light;
+        "wind" (2026-10-25) keeps the no-ADAF growth (the unradiated energy leaves
+        in an outflow) and dims only L_bol, so the mass history is bit-identical
+        to ``adaf_eta_crit=0`` and L = L_off * min(1, eta_eff/eta_crit).
 
     Returns
     -------
@@ -557,6 +715,15 @@ def process_evolution_full_history(transfer_function, n_steps, M_BHs, erdf,
     etas : ndarray, shape (size, n_steps)
         Eddington ratios at each sub-step.
     """
+    if cap_mode not in ("freeze", "clipboost"):
+        raise ValueError(f"cap_mode must be 'freeze' or 'clipboost' (got {cap_mode!r})")
+    if adaf_mass_budget not in ("consistent", "wind"):
+        raise ValueError(f"adaf_mass_budget must be 'consistent' or 'wind' (got {adaf_mass_budget!r})")
+    # Which eta_crit each side of the model sees: the GROWTH (delta_g, the cap
+    # re-solve, clipboost) runs ADAF-off under the wind budget; the LIGHT (eps_eff
+    # in the L_bol factor) always sees the regime.
+    adaf_growth = 0.0 if adaf_mass_budget == "wind" else adaf_eta_crit
+    adaf_light = adaf_eta_crit
 
     time_start = time.time()
 
@@ -582,12 +749,12 @@ def process_evolution_full_history(transfer_function, n_steps, M_BHs, erdf,
     etas_raw = np.exp(log_arg)
 
     # --- Per-substep growth contribution (uncapped) ---
-    if rad_efficiency_model == "constant":
+    if rad_efficiency_model == "constant" and adaf_growth <= 0.0:
         # eps == rad_efficiency everywhere -> correction == 1
         correction = np.ones_like(etas_raw)
         delta_g = etas_raw * growth_const
-    elif rad_efficiency_model == "madau+":
-        eps_raw = get_madau_efficiency_epsilon(etas_raw, rad_efficiency)
+    elif rad_efficiency_model in ("constant", "madau+"):
+        eps_raw = effective_efficiency(etas_raw, rad_efficiency, rad_efficiency_model, adaf_growth)
         correction = (1.0 - eps_raw) / (1.0 - rad_efficiency)
         delta_g = etas_raw * correction * growth_const
     else:
@@ -647,9 +814,8 @@ def process_evolution_full_history(transfer_function, n_steps, M_BHs, erdf,
     # Recompute eps at the effective eta so L_bol's (eps/eps_base) factor is
     # consistent with the actually-accreted rate. For the "constant" model
     # this is a no-op (eps == rad_efficiency).
-    if rad_efficiency_model == "madau+":
-        eps_eff = get_madau_efficiency_epsilon(etas_eff, rad_efficiency)
-    else:
+    eps_eff = effective_efficiency(etas_eff, rad_efficiency, rad_efficiency_model, adaf_light)
+    if np.ndim(eps_eff) == 0:
         eps_eff = np.full_like(etas_eff, rad_efficiency)
 
     # --- Mass history (uses capped cumulative growth) ---
@@ -662,6 +828,39 @@ def process_evolution_full_history(transfer_function, n_steps, M_BHs, erdf,
     factor = (eps_eff / rad_efficiency) * (10**log_csi)
     L_bols = M_BHs_history * etas_eff * factor
     np.clip(L_bols, None, 1e20, out=L_bols)
+
+    # --- Optional redistribution (clipboost) ------------------------------------
+    # Touches only rows that contain a draw above the ceiling cap_f * eta_c or
+    # whose uncapped growth exceeds the cap; every other row keeps the Option-B
+    # result above bit for bit. Touched rows reach exactly the Option-B growth of
+    # the interval (the last cumulative value is pinned to it), so the
+    # snapshot-end mass M_BH * exp(growth) is bit-identical for every row.
+    if cap_mode == "clipboost":
+        ceiling = clipboost_ceiling(n_steps, growth_const, rad_efficiency,
+                                    rad_efficiency_model, growth_max, cap_f, adaf_eta_crit=adaf_growth)
+        capped = (growth_cumsum_uncapped[:, -1] > growth_max) | (etas_raw.max(axis=1) > ceiling)
+        if np.any(capped):
+            target = growth_cumsum[capped, -1]      # the Option-B growth of the interval
+            eta_cb = clipboost_etas(etas_raw[capped], growth_const, rad_efficiency,
+                                    rad_efficiency_model, target, ceiling, adaf_eta_crit=adaf_growth)
+            dg_cb = _growth_per_step(eta_cb, growth_const, rad_efficiency,
+                                     rad_efficiency_model, adaf_growth)
+            cum_cb = np.cumsum(dg_cb, axis=1)
+            cum_cb[:, -1] = target
+            dge_cb = np.diff(cum_cb, axis=1, prepend=0.0)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                corr_cb = np.where(eta_cb > 0, dg_cb / (eta_cb * growth_const), 1.0)
+                eta_eff_cb = np.where(corr_cb > 0, dge_cb / (corr_cb * growth_const), 0.0)
+            eps_eff_cb = effective_efficiency(eta_eff_cb, rad_efficiency, rad_efficiency_model, adaf_light)
+            if np.ndim(eps_eff_cb) == 0:
+                eps_eff_cb = np.full_like(eta_eff_cb, rad_efficiency)
+            M_cb = M_BHs[capped][:, None] * np.exp(cum_cb)
+            np.clip(M_cb, None, 1e15, out=M_cb)
+            L_cb = M_cb * eta_eff_cb * (eps_eff_cb / rad_efficiency) * (10**nc.log_csi)
+            np.clip(L_cb, None, 1e20, out=L_cb)
+            M_BHs_history[capped] = M_cb
+            L_bols[capped] = L_cb
+            etas_eff[capped] = eta_eff_cb
 
     if print_times:
         print(f"TOTAL TIME: {time.time() - time_start:.4f}s")
@@ -677,8 +876,14 @@ def evolve_BHs_full_history(transfer_function, M_BHs, delta_t, erdf,
                             rad_efficiency_model="constant",
                             parallelize=True, num_workers=None,
                             backend="threading", print_info=False,
-                            growth_max=50.0, madau_feff_correction=None):
+                            growth_max=50.0, madau_feff_correction=None,
+                            cap_mode="freeze", cap_f=8.0, adaf_eta_crit=0.0,
+                            adaf_mass_budget="consistent"):
     """Evolve BHs and return full per-sub-step history arrays.
+
+    ``cap_mode`` / ``cap_f``: what a BH does after hitting the per-snapshot
+    growth cap -- see :func:`process_evolution_full_history`. Default "freeze"
+    is the historical behaviour (bit-identical).
 
     ``madau_feff_correction`` is accepted for API parity with ``evolve_BHs`` but
     is a **physical no-op here**: the full-history engine
@@ -755,7 +960,7 @@ def evolve_BHs_full_history(transfer_function, M_BHs, delta_t, erdf,
         rngs_local = erdf.rng.spawn(num_workers)
 
         results = Parallel(n_jobs=num_workers, backend=backend)(
-            delayed(process_evolution_full_history)(transfer_function, n_steps, M_BH_chunk, erdf, growth_const, rad_efficiency, size_chunk, rng_local, log_halo_rates_chunk, rad_efficiency_model, growth_max=growth_max)
+            delayed(process_evolution_full_history)(transfer_function, n_steps, M_BH_chunk, erdf, growth_const, rad_efficiency, size_chunk, rng_local, log_halo_rates_chunk, rad_efficiency_model, growth_max=growth_max, cap_mode=cap_mode, cap_f=cap_f, adaf_eta_crit=adaf_eta_crit, adaf_mass_budget=adaf_mass_budget)
             for M_BH_chunk, size_chunk, rng_local, log_halo_rates_chunk in zip(MBHs_chunks, size_chunks, rngs_local, log_halo_rates_chunks)
         )
         M_BHs_list, L_bols_list, etas_list = zip(*results)
@@ -765,7 +970,7 @@ def evolve_BHs_full_history(transfer_function, M_BHs, delta_t, erdf,
         etas = np.concatenate(etas_list)
 
     else:
-        M_BHs, L_bols, etas = process_evolution_full_history(transfer_function, n_steps, M_BHs, erdf, growth_const, rad_efficiency, size, erdf.rng, log_halo_rates_array, rad_efficiency_model, growth_max=growth_max)
+        M_BHs, L_bols, etas = process_evolution_full_history(transfer_function, n_steps, M_BHs, erdf, growth_const, rad_efficiency, size, erdf.rng, log_halo_rates_array, rad_efficiency_model, growth_max=growth_max, cap_mode=cap_mode, cap_f=cap_f, adaf_eta_crit=adaf_eta_crit, adaf_mass_budget=adaf_mass_budget)
 
     if print_info:
         print("TIME TO EVOLVE BHs", time.time() - time_here)

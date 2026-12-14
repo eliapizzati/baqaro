@@ -71,7 +71,7 @@ from baqaro.utils.logging import  set_logger
 from baqaro.utils.my_dir import get_input_path_HBT_data, get_output_path
 from baqaro.utils.local_utils import get_mass_resolution_simulation
 from baqaro.utils.my_units import mass_units, halo_mass_units_hbt
-from baqaro.utils.provenance import write_run_provenance
+from baqaro.utils.provenance import write_run_provenance, halo_rate_patch_fields
 
 
 
@@ -86,6 +86,9 @@ DEFAULT_SOURCE_DIR = os.environ.get("BAQARO_SOURCE_DIR", "machine_igm")  # site 
 print_debug_info = False  # Enable verbose mass conservation checks (slow on subsampled runs)
 RNG_SEED = int(os.environ.get("BAQARO_RNG_SEED", "12345"))  # Fixed seed for reproducibility
 rng = default_rng(RNG_SEED)  # keep the resolved int around: it is what gets persisted
+# Separate stream for the merger-fraction Bernoulli draws so enabling that knob
+# does not perturb the accretion/seeding random sequence of the same seed.
+rng_mergers = default_rng([RNG_SEED, 7919])
 source_dir = DEFAULT_SOURCE_DIR
 
 
@@ -138,7 +141,19 @@ _DEFAULTS = {
 }
 
 # Tier 2: registry lookup (if BAQARO_BESTFIT_NAME is a known key)
-bestfit_name = os.environ.get("BAQARO_BESTFIT_NAME", None)
+# Default = the adopted fiducial (2026-11-06): an UNSET BAQARO_BESTFIT_NAME resolves to
+# ``fiducial.BESTFIT_NAME``, exactly as every reader does (``load_data_to_plot``,
+# ``RunIdentity.from_env``), so a bare forward run writes the file a bare plot looks for
+# and runs under the registry model check. ``BAQARO_BESTFIT_NAME=""`` (set, empty) is the
+# explicit "no bestfit": the hardcoded defaults above, no ``_bestfit_`` token.
+_bf_env = os.environ.get("BAQARO_BESTFIT_NAME")
+if _bf_env is None:
+    from baqaro.utils.fiducial import BESTFIT_NAME as _FID_BESTFIT_NAME
+    bestfit_name = _FID_BESTFIT_NAME
+    print(f"BAQARO_BESTFIT_NAME unset -> the fiducial {bestfit_name!r} "
+          "(BAQARO_BESTFIT_NAME='' for the hardcoded defaults)")
+else:
+    bestfit_name = _bf_env or None
 _registry_entry = None
 if bestfit_name:
     from baqaro.core_functions.bestfit_registry import BESTFIT_REGISTRY
@@ -273,6 +288,40 @@ if madau_feff_correction != FIDUCIAL_MADAU_FEFF_CORRECTION:
           f"{'on' if madau_feff_correction else 'off'} -> NOT the fiducial "
           f"setting ({'on' if FIDUCIAL_MADAU_FEFF_CORRECTION else 'off'}). "
           "This changes the model; do not mix with fiducial products.")
+
+# Radiatively inefficient (ADAF) luminosity regime (Habouzit+22 Sec. 2.2 after
+# Churazov+05; added 2026-10-13). BAQARO_ADAF_ETA_CRIT > 0 makes the engine
+# scale L_bol by eta/eta_crit for eta < eta_crit; the same eps in the mass budget, (1 - eps_eff) (consistent budget, 2026-10-13).
+# OFF (0) in the fiducial. Any non-zero value CHANGES the model (re-DE +
+# re-MCMC) and tags the filename `_adaf{eta}` right after `_feffcorr`; the parse
+# and the token come from the same sim_config pair so they cannot disagree.
+# BAQARO_ADAF_MASS_BUDGET=wind (2026-10-24): the unradiated energy leaves in a wind
+# instead, so the mass growth is the no-ADAF one and only L_bol is dimmed; token
+# `_adaf{eta}wind`.
+from baqaro.utils.sim_config import (
+    adaf_eta_crit_from_env, adaf_mass_budget_from_env, adaf_suffix, check_adaf_feff,
+    FIDUCIAL_ADAF_ETA_CRIT, FIDUCIAL_ADAF_MASS_BUDGET)
+adaf_eta_crit = adaf_eta_crit_from_env()
+adaf_mass_budget = adaf_mass_budget_from_env()
+# consistent budget + f_eff OFF would bias the table/Branch-C mean growth (review M2).
+check_adaf_feff(adaf_eta_crit, adaf_mass_budget, madau_feff_correction, producer='main_evolution run')
+if adaf_eta_crit > 0.0:
+    _budget_txt = ("eps_eff in the mass budget too" if adaf_mass_budget == "consistent"
+                   else "WIND budget: mass growth as without ADAF, only the light is dimmed")
+    print(f"[ADAF MODE] BAQARO_ADAF_ETA_CRIT={adaf_eta_crit:g} -> L_bol *= eta/eta_crit "
+          f"for eta < eta_crit (Habouzit+22 regime; {_budget_txt}). "
+          f"{'This IS the fiducial setting' if (adaf_eta_crit == FIDUCIAL_ADAF_ETA_CRIT and adaf_mass_budget == FIDUCIAL_ADAF_MASS_BUDGET) else 'NOT the fiducial setting'}; "
+          f"tagging output filename '{adaf_suffix(adaf_eta_crit, adaf_mass_budget)}'.")
+# The fit's model identity vs this run's env (registry "model" field, 2026-10-25):
+# an ADAF-fitted key without the regime, or the wind fiducial under the consistent
+# budget, is a hard error (BAQARO_ALLOW_MODEL_MISMATCH=1 for deliberate A/Bs).
+if _registry_entry is not None:
+    from baqaro.core_functions.bestfit_registry import check_model_matches_env
+    from baqaro.utils.sim_config import merger_delay_mode as _active_merger_mode
+    from baqaro.utils.sim_config import halo_mass_def as _active_halo_mass_def
+    check_model_matches_env(bestfit_name, _registry_entry, adaf_eta_crit=adaf_eta_crit,
+                            adaf_mass_budget=adaf_mass_budget, merger_delay_mode=_active_merger_mode,
+                            halo_mass_def=_active_halo_mass_def, producer="main_evolution run")
 if bestfit_name:
     print(f"  → tagging output filename: _bestfit_{bestfit_name}")
     print(f"     log_eta_mean_0    = {erdf_params_dict['log_eta_mean_0']}")
@@ -283,6 +332,21 @@ if bestfit_name:
 # --- Physics Toggles ---
 accretion_on = True   # Enable black hole accretion
 merger_on = env_bool("BAQARO_MERGER_ON", True)  # BH-BH mergers; BAQARO_MERGER_ON=0 disables
+# Merger-physics knobs (see core_functions/merger_knobs.py): a completion
+# probability per BH-BH pair, a minimum mass ratio below which pairs never
+# complete, and a scale on the GW mass loss of the remnant. All default to
+# "off" (1 / 0 / 0); each emits a filename token via physics_toggle_suffix.
+from baqaro.core_functions.merger_knobs import (
+    apply_merger_knobs, merger_knobs_active, read_merger_knobs_from_env,
+)
+merger_knobs = read_merger_knobs_from_env()
+merger_fraction, merger_q_min, merger_gw_loss = merger_knobs.fraction, merger_knobs.q_min, merger_knobs.gw_loss
+merger_knobs_on = merger_on and merger_knobs_active(*merger_knobs)
+if merger_knobs_on:
+    print(f"[MERGER KNOBS] fraction={merger_fraction:g} q_min={merger_q_min:g} "
+          f"gw_loss={merger_gw_loss:g} fq=(q0={merger_knobs.fq_q0:g}, gamma={merger_knobs.fq_gamma:g})")
+merger_knob_totals = dict(n_pairs=0, n_binary=0, n_dropped_qmin=0, n_dropped_fq=0, n_dropped_fraction=0,
+                          mass_dropped=0.0, mass_gw_lost=0.0)
 fw_approx = False     # Use FW lognormal approximation for bulk (70%) of transfer function lookups
 
 # --- Plateaued-halo accretion (env-gated; default NON-ACCRETING) ---------------
@@ -306,7 +370,9 @@ if not NONACCRETING_ZERO_RATE:
 # ``core_functions/merger_catalog.py``).
 # Adds <~5% to the merger-block runtime; <~1 GB peak RAM for typical runs.
 # Survivor data (track IDs and BH masses of halos alive at z=0) is saved alongside.
-record_merger_catalog = False
+# Off by default; BAQARO_RECORD_MERGER_CATALOG=1 turns it on (the
+# merger-fraction figure needs it).
+record_merger_catalog = env_bool("BAQARO_RECORD_MERGER_CATALOG", False)
 
 # --- Parallelization ---
 # Option 1: Numba prange (preferred — no Python overhead, NUMBA_NUM_THREADS set at top of file)
@@ -335,7 +401,8 @@ halo_filtering_mode = "global"  # Options: "local", "global"
 # tdyn_fraction_default is sim-dependent (sim_config.py). 0.20 at
 # L2800N5040, 0.25 at L2800N10080 (the latter has finer Δt/t_dyn cadence).
 from baqaro.utils.sim_config import (
-    tdyn_fraction_default, fold_subhalo_mass, merger_delay_mode,
+    tdyn_fraction_default, fold_subhalo_mass, merger_delay_mode, halo_mass_def,
+    halo_histories_name,
 )
 
 
@@ -395,26 +462,12 @@ redshift_file = os.path.join(path_sim, f"{simulation_name}/output_list.txt")
 path_in = os.path.join(folder_hbt, "OrderedSubSnap_{snap_nr:03d}.hdf5")
 
 # --- Output File Naming ---
-# NB: the historical `_6d` token ("6 free parameters") was dropped —
-# it was constant in every name, never varied, and the emulator/chain names had
-# already dropped it. All on-disk products were renamed to match.
-name_file = "{}_erdf_{}_maxsnap_{}".format(
-    simulation_name, erdf_model, max_snap
-    )
-
-if fold_subhalo_mass:
-    name_file += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file += "_{}".format(merger_delay_mode)
-
-if notes_file is not None:
-    name_file += "_{}".format(notes_file)
-
-# Best-fit tag (see BAQARO_BESTFIT_NAME above). Placed AFTER notes_file but
-# BEFORE the subset suffix so all bestfit_X variants of the same notes
-# config sort together on disk.
-if bestfit_name:
-    name_file += "_bestfit_{}".format(bestfit_name)
+# ONE grammar for every product: utils.run_identity.RunIdentity (2026-11-04). The
+# token order is documented there; the resolution of each
+# token (notes / bestfit / subset / cap / f_eff / ADAF / toggles / overrides) stays
+# in this driver, the string is assembled in one place.
+from baqaro.utils.run_identity import RunIdentity, check_basename
+from baqaro.utils.sim_config import physics_toggle_suffix
 
 # Append subset tag so subsampled runs land in different files than full runs
 # (and different subsample configs land in different files than each other).
@@ -429,33 +482,13 @@ if use_subsample:
         seed=subsample_rng_seed,
         keep_all_above_log_M=subsample_keep_all_above_log_M,
     )
-    name_file += f"_sub_{subset_tag}"
 
-# Tag the output filename when running in growth-cap mode so capped runs
-# do not silently overwrite the fiducial. Default 50.0 → no token.
-if growth_sum_max != 50.0:
-    # Format: 4.6 -> "g4.6", 7.0 -> "g7", 12.0 -> "g12" (compact).
-    if float(growth_sum_max).is_integer():
-        _g_tok = f"g{int(growth_sum_max)}"
-    else:
-        _g_tok = f"g{growth_sum_max:g}"
-    name_file += f"_{_g_tok}"
-
-# Tag the output filename when the madau f_eff correction is on, so corrected
-# and uncorrected products coexist on disk. Default off → no token.
-if madau_feff_correction:
-    name_file += "_feffcorr"
-
-# Tag the output filename for the model-changing physics toggles
-# (BAQARO_MERGER_ON / BAQARO_RAD_EFFICIENCY_MODEL / BAQARO_TAU_COH_ZERO /
-# BAQARO_FORCE_NO_SAMPLER). These change the physics but previously produced
-# no token, so a diagnostic run under a registered bestfit name would
-# overwrite the fiducial product. Production defaults →
-# empty string → fiducial filename unchanged.
-from baqaro.utils.sim_config import physics_toggle_suffix
+# Model-changing physics toggles (BAQARO_MERGER_ON / BAQARO_RAD_EFFICIENCY_MODEL /
+# BAQARO_TAU_COH_ZERO / BAQARO_FORCE_NO_SAMPLER / merger knobs). They change the
+# physics but used to produce no token, so a diagnostic run under a registered
+# bestfit name overwrote the fiducial product. Production defaults -> "".
 _phys_tok = physics_toggle_suffix()
 if _phys_tok:
-    name_file += _phys_tok
     print(f"[PHYSICS-TOGGLE MODE] non-default physics toggle(s) active; "
           f"tagging output filename '{_phys_tok}'. This is NOT the production setting.")
 
@@ -463,14 +496,36 @@ if _phys_tok:
 # stops e.g. `BAQARO_BESTFIT_NAME=<registered> BAQARO_LOGTCOHERENCE=7.0` from
 # silently overwriting the registered run, and it is the token the plotting
 # layer's `_variant_path("tau7")` looks for.
-if _param_overrides:
-    _par_tok = "".join(f"_{tok}{val:g}" for tok, val in _param_overrides)
-    name_file += _par_tok
+_par_tok = "".join(f"_{tok}{val:g}" for tok, val in _param_overrides)
+# the same rule as utils.run_identity.param_override_suffix (used by launchers to predict this run's name)
+from baqaro.utils.run_identity import param_override_suffix as _param_override_suffix
+assert _par_tok == _param_override_suffix(_registry_entry, os.environ), (
+    _par_tok, _param_override_suffix(_registry_entry, os.environ))
+if _par_tok:
     print(f"[PARAM-OVERRIDE MODE] {len(_param_overrides)} param(s) moved off the "
           f"registered bestfit; tagging output filename '{_par_tok}'.")
 
-path_file = os.path.join(path_out, "evolution", f"bh_evolution_{name_file}.hdf5")
-path_log = os.path.join(path_out, "logs", f"bh_evolution_{name_file}.log")
+run_identity = RunIdentity(
+    simulation_name=simulation_name, max_snap=max_snap, erdf_model=erdf_model,
+    fold_subhalo_mass=fold_subhalo_mass, merger_delay_mode=merger_delay_mode,
+    halo_mass_def=halo_mass_def,
+    notes_file=notes_file, bestfit_name=bestfit_name,
+    subset_tag=subset_tag if use_subsample else None,
+    growth_sum_max=growth_sum_max, madau_feff_correction=madau_feff_correction,
+    adaf_eta_crit=adaf_eta_crit, adaf_mass_budget=adaf_mass_budget,
+    physics_suffix=_phys_tok, param_override_suffix=_par_tok,
+)
+name_file = run_identity.name_file
+
+# Bounded product names (utils/run_identity.py, 2026-11-19): the historical full name when it fits in
+# NAME_BUDGET, else a compacted name + hash; an existing pre-rule file of this identity is resolved (so the
+# overwrite guard below still sees it). Every output name is checked NOW, not after the evolution.
+path_file = run_identity.forward_run_file(path_out)
+path_log = run_identity.forward_run_log(path_out)
+_catalog_path_planned = run_identity.merger_catalog_file(path_out)
+_writes_catalog = bool(merger_on and record_merger_catalog)
+for _p in (path_file, path_log) + ((_catalog_path_planned,) if _writes_catalog else ()):
+    check_basename(_p)                         # main_evolution writes no temporary name
 
 # ==============================================================================
 # OVERWRITE GUARDS
@@ -534,6 +589,8 @@ if os.path.exists(path_file) and not _allow_overwrite:
         "variant token is missing — check BAQARO_BESTFIT_NAME is registered "
         "and the physics/param toggles you set actually emit a token.\n")
 
+run_identity.register(path_out, path_file, path_log,                    # no-op unless the name is compacted
+                      *((_catalog_path_planned,) if _writes_catalog else ()))
 logger = set_logger(path_log)
 
 
@@ -555,13 +612,13 @@ if print_debug_info:
 
 # --- Build File Paths for Precomputed Data ---
 
-name_file_halos = "{}_maxsnap{}_nboundthresh{}_halofilter_{}_tdynfraction_{}".format(
-    simulation_name, max_snap, nbound_threshold, halo_filtering_mode, tdyn_fraction_default
-    )
-if fold_subhalo_mass:
-    name_file_halos += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file_halos += "_{}".format(merger_delay_mode)
+# The ONE builder of the halo-product name (sim_config.halo_histories_name, 2026-11-06);
+# the same tokens sit in run_identity.halo_tokens, so run and halo names cannot drift.
+name_file_halos = halo_histories_name(
+    max_snap, nbound_threshold, halo_filtering_mode, tdyn_fraction_default,
+    simulation_name_=simulation_name, fold_subhalo_mass_=fold_subhalo_mass,
+    merger_delay_mode_=merger_delay_mode, halo_mass_def_=halo_mass_def)
+assert name_file_halos.endswith(run_identity.halo_tokens), (name_file_halos, run_identity.halo_tokens)
 
 name_file_accretion = "accretion_rates_{}".format(name_file_halos)
 name_file_specific_cold_accretion = "specific_cold_accretion_rates_{}".format(name_file_halos)
@@ -590,7 +647,17 @@ path_file_trees = os.path.join(path_out, "halo_histories", f"{name_folder_merger
 def _mmap_full_array(path, label, *, required):
     if os.path.exists(path):
         print(f"Loading {label} from {path}")
-        return np.load(path, mmap_mode="r")
+        try:
+            return np.load(path, mmap_mode="r")
+        except ValueError as exc:
+            # A full file that exists but has no valid .npy header (e.g. a
+            # transfer still in progress) is treated like an absent one in
+            # subsample mode; a later read of it through the path still fails.
+            if required:
+                raise
+            print(f"  ⚠ [subsample] full {label} at {path} is UNREADABLE ({exc}); "
+                  f"treating it as absent and relying on the cached subset slice.")
+            return None
     if required:
         raise FileNotFoundError(
             f"{label} not found at {path} (required in full-sim mode)."
@@ -625,6 +692,15 @@ mt_birth_index = np.array(merger_trees.snapshot_indexes_of_birth)  # Snapshot of
 mt_death_index = np.array(merger_trees.snapshot_indexes_of_death)  # Snapshot of halo death (-1 = alive)
 mt_track_ids = np.array(merger_trees.track_ids)                    # Unique halo track ID
 mt_merger_ids = np.array(merger_trees.merger_track_ids)            # Track ID of merger target (-1 = disrupted)
+if np.any(mt_merger_ids < -1) and not env_bool("BAQARO_ALLOW_WRAPPED_TREES", False):
+    # BAQARO_ALLOW_WRAPPED_TREES=1 runs the historical (buggy) behaviour on purpose,
+    # e.g. for an A/B against repaired trees. Never for a product.
+    raise RuntimeError(
+        "merger_track_ids holds values below -1: 32-bit-wrapped SinkTrackId targets "
+        "(HBT-HERONS bug, found 2026-09-05). A negative id would silently index from the "
+        "end of every array. Rebuild the trees with halo_mass_histories_saver "
+        "(get_merger_trees unwraps the ids)"
+        ".")
 print("Prefetch complete.")
 
 # --- Precompute Constant Masks ---
@@ -649,8 +725,35 @@ if use_subsample:
         subsample_log_M_lo, subsample_log_M_hi, subsample_n_bins + 1
     )
     subsets_dir = os.path.join(path_out, "halo_subsets")
+    # Shared closure for merger-tree variants (2026-09-06). The subsample is
+    # "roots drawn at z=0 + everything that merges into them", computed from
+    # the merger tree; a tree variant is a different tree file, so a run
+    # would rebuild the subset and its two ~224 GB eager caches (4 h, 450 GB
+    # on the 10k box) although the roots are identical and the closure differs
+    # only by the orphans whose targets were forwarded through a dead halo.
+    # BAQARO_SUBSET_FROM_MODE=<mode> reuses the subset + caches built for that
+    # mode (normally instant_new). Approximation: a forwarded orphan whose new
+    # target is outside the shared subset has its deposit aborted instead of
+    # landing (well under 1% of events). The env var is in the provenance.
+    subset_from_mode = os.environ.get("BAQARO_SUBSET_FROM_MODE", "").strip()
+    name_file_halos_subset = name_file_halos
+    if subset_from_mode and subset_from_mode != merger_delay_mode:
+        if merger_delay_mode == "instant_old" or subset_from_mode == "instant_old":
+            raise ValueError("BAQARO_SUBSET_FROM_MODE cannot involve instant_old (no mode token in the name)")
+        from baqaro.utils.sim_config import split_merger_delay_mode as _split
+        if _split(subset_from_mode)[1] != _split(merger_delay_mode)[1]:   # e.g. instant_new for a _v2 tree
+            raise ValueError(f"BAQARO_SUBSET_FROM_MODE={subset_from_mode} is another product generation than "
+                             f"the trees {merger_delay_mode} (generation tags must match)")
+        name_file_halos_subset = name_file_halos.replace(f"_{merger_delay_mode}", f"_{subset_from_mode}")
+        _shared = os.path.join(subsets_dir, f"subset_{name_file_halos_subset}_{subset_tag}.npz")
+        if not os.path.exists(_shared):
+            # never build it here: it would be built from THIS mode's trees and saved under the other mode's name
+            raise FileNotFoundError(f"BAQARO_SUBSET_FROM_MODE={subset_from_mode}: no shared subset at {_shared} "
+                                    f"(it is never rebuilt from the {merger_delay_mode} trees; 2026-11-19)")
+        print(f"[SUBSET] sharing the closure of merger mode {subset_from_mode!r}: "
+              f"subset + eager caches named ..._{subset_from_mode}_{subset_tag}")
     subset_path = os.path.join(
-        subsets_dir, f"subset_{name_file_halos}_{subset_tag}.npz"
+        subsets_dir, f"subset_{name_file_halos_subset}_{subset_tag}.npz"
     )
 
     if os.path.exists(subset_path):
@@ -747,12 +850,28 @@ if use_subsample:
     print("Eager-loading subset halo data into RAM (multi-node friendly)...")
     _t_eager = time.time()
     _eager_cache_masses = os.path.join(
-        subsets_dir, f"subset_{name_file_halos}_{subset_tag}__halo_masses.npy"
+        subsets_dir, f"subset_{name_file_halos_subset}_{subset_tag}__halo_masses.npy"
     )
     _eager_cache_rates = os.path.join(
         subsets_dir,
-        f"subset_{name_file_halos}_{subset_tag}__specific_cold_accretion_rates.npy",
+        f"subset_{name_file_halos_subset}_{subset_tag}__specific_cold_accretion_rates.npy",
     )
+    if name_file_halos_subset != name_file_halos:
+        # BAQARO_SUBSET_FROM_MODE: a missing or wrong-shape shared cache would be (re)built by
+        # extract_subset_slice_cached from THIS mode's arrays under the OTHER mode's name: refuse (2026-11-19)
+        for _cache, _full in ((_eager_cache_masses, path_file_halo_masses),
+                              (_eager_cache_rates, path_file_specific_cold_accretion)):
+            if not os.path.exists(_cache):
+                raise FileNotFoundError(f"shared eager cache {_cache} is missing (never built under the shared name)")
+            _have = tuple(np.load(_cache, mmap_mode="r").shape)
+            # cache-only deployments (no full array) are supported: then only the columns can be checked
+            try:                                   # an absent or unreadable full array: check the columns only
+                _rows = int(np.load(_full, mmap_mode="r").shape[0])
+            except (OSError, ValueError):
+                _rows = _have[0]
+            _want = (_rows, n_subset)
+            if _have != _want:
+                raise ValueError(f"shared eager cache {_cache} has shape {_have}, expected {_want}")
     halo_masses_all = extract_subset_slice_cached(
         full_path=path_file_halo_masses,
         subset_indices=subset_indices,
@@ -1040,6 +1159,8 @@ for i in snapshots:
             rng_buffers=_rng_buffers,
             growth_max=growth_sum_max,
             madau_feff_correction=madau_feff_correction,
+            adaf_eta_crit=adaf_eta_crit,
+            adaf_mass_budget=adaf_mass_budget,
         )
 
         black_hole_masses_all[i, idx_evolving_storage] = bh_next
@@ -1102,6 +1223,49 @@ for i in snapshots:
         src_pos = _to_storage(src_ids)
         dest_pos = _to_storage(dest_ids)
 
+        # --- Merger-physics knobs (BAQARO_MERGER_FRACTION / _QMIN / _GW_LOSS) ---
+        # Decide which BH-BH pairs complete and how much mass the remnant keeps,
+        # on the immediate pairs with the target's start-of-snapshot mass.
+        # Dropped pairs leave the catalogue and the deposit; their secondary
+        # mass is lost like an aborted merger.
+        deposit_masses = black_hole_masses_all[i - 1, src_pos]
+        if merger_knobs_on and src_pos.size > 0:
+            keep_pairs, deposit_masses, knob_stats = apply_merger_knobs(
+                deposit_masses, black_hole_masses_all[i, dest_pos],
+                fraction=merger_fraction, q_min=merger_q_min,
+                gw_loss=merger_gw_loss, rng=rng_mergers, fq=merger_knobs.fq,
+            )
+            for _k, _v in knob_stats.items():
+                merger_knob_totals[_k] += _v
+            src_ids, dest_ids = src_ids[keep_pairs], dest_ids[keep_pairs]
+            src_pos, dest_pos = src_pos[keep_pairs], dest_pos[keep_pairs]
+            deposit_masses = deposit_masses[keep_pairs]
+
+        # --- Cycle guard ---
+        # A consistent tree has no same-snapshot cycles (A->B, B->A); a delayed
+        # tree built before 2026-09-04 could, and both the catalogue recorder
+        # and the chain resolution below then never terminate. Drop every
+        # source whose chain does not end within 64 hops (aborted; mass lost).
+        if src_pos.size > 0:
+            _cmap = np.full(n_storage, -1, dtype=dest_pos.dtype)
+            _cmap[src_pos] = dest_pos
+            _cur = dest_pos.copy()
+            _cyc = np.zeros(src_pos.size, dtype=bool)
+            for _ in range(64):
+                _alive = _cur != -1
+                if not _alive.any():
+                    break
+                _cyc |= _alive & (_cur == src_pos)
+                _cur = np.where(_alive, _cmap[np.where(_alive, _cur, 0)], -1)
+            _drop = _cyc | (_cur != -1)
+            if _drop.any():
+                logger.warning("Snapshot {}: {} merger sources in same-snapshot cycles or chains "
+                               "longer than 64 hops -- dropped (mass lost)".format(i, int(_drop.sum())))
+                _keep = ~_drop
+                src_ids, dest_ids = src_ids[_keep], dest_ids[_keep]
+                src_pos, dest_pos = src_pos[_keep], dest_pos[_keep]
+                deposit_masses = deposit_masses[_keep]
+
         # --- Record the merger catalogue (before chain resolution) ---
         # Captures binary-event structure: chains like A->B->C and
         # multi-source-into-same-dest (A->D, B->D) are decomposed into
@@ -1137,7 +1301,7 @@ for i in snapshots:
             mapping = np.full(n_storage, -1, dtype=dest_pos.dtype)
             mapping[src_pos] = dest_pos
             final_dest_pos = dest_pos.copy()
-            for _ in range(len(src_pos)):  # Max iterations = chain length
+            for _ in range(min(len(src_pos), 256)):  # chains end within 64 hops (cycle guard above)
                 next_dest_pos = mapping[final_dest_pos]
                 mask_chain = next_dest_pos != -1
                 if not np.any(mask_chain):
@@ -1146,14 +1310,16 @@ for i in snapshots:
             dest_pos = final_dest_pos
 
         # --- Accumulate Merged Masses ---
-        # Use np.add.at for safe accumulation when multiple sources merge into same dest
-        np.add.at(black_hole_masses_all[i], dest_pos, black_hole_masses_all[i - 1, src_pos])
+        # Use np.add.at for safe accumulation when multiple sources merge into
+        # same dest. deposit_masses == the source masses unless a merger knob
+        # removed GW-radiated mass.
+        np.add.at(black_hole_masses_all[i], dest_pos, deposit_masses)
 
         if print_debug_info:
-            print("Amount of mass merged", np.sum(black_hole_masses_all[i - 1, src_pos]))
+            print("Amount of mass merged", np.sum(deposit_masses))
             print("Mass post mergers", np.sum(black_hole_masses_all[i, np.unique(dest_pos)]),
                   " (should be equal to: {})".format(
-                      np.sum(black_hole_masses_all[i - 1, src_pos]) + np.sum(copy_debug)))
+                      np.sum(deposit_masses) + np.sum(copy_debug)))
 
         merged_black_holes_total += src_ids.size
         logger.info("Merged black holes: {}".format(src_ids.size))
@@ -1213,6 +1379,15 @@ if print_debug_info:
     logger.info("Total mass in black holes: {:.4e}".format(np.sum(black_hole_masses_all[-1])))
     logger.info("BHs spawned: {}".format(new_black_holes_total))
     logger.info("BHs merged: {}".format(merged_black_holes_total))
+    if merger_knobs_on:
+        logger.info("Merger knobs (fraction={:g}, q_min={:g}, gw_loss={:g}, fq q0={:g} gamma={:g}): pairs {:,d}, "
+                    "BH-BH binaries {:,d}, dropped by q_min {:,d}, by f(q) {:,d}, by fraction {:,d}, "
+                    "mass dropped {:.4g}, GW mass lost {:.4g} (code units)".format(
+                        merger_fraction, merger_q_min, merger_gw_loss, merger_knobs.fq_q0, merger_knobs.fq_gamma,
+                        merger_knob_totals["n_pairs"], merger_knob_totals["n_binary"],
+                        merger_knob_totals["n_dropped_qmin"], merger_knob_totals["n_dropped_fq"],
+                        merger_knob_totals["n_dropped_fraction"],
+                        merger_knob_totals["mass_dropped"], merger_knob_totals["mass_gw_lost"]))
     logger.info("BHs disrupted: {}".format(lost_black_holes_total))
     logger.info("Net BHs (spawned - disrupted): {}".format(new_black_holes_total - lost_black_holes_total))
 
@@ -1243,19 +1418,52 @@ logger.info("Luminosity array size: {:.2f} GB".format(Lbols_all.nbytes / 1e9))
 
 time_here = time.time()
 logger.info("Saving the arrays to an HDF5 file")
+
+# --- Which snapshot rows to store ---
+# BAQARO_SNAPSHOTS_TO_SAVE="6,8,10,...": keep only those snapshots (the last
+# one is always kept) in the per-halo arrays, like the reduced-snapshot
+# multinode files. The stored ``snapshots`` dataset lists exactly the rows
+# written, which is how the loaders map a row back to its snapshot
+# (``DataLoader`` translates through ``file['snapshots']``). Unset = all rows.
+# The merger catalogue and survivors are unaffected (accumulated every snap).
+_save_env = os.environ.get("BAQARO_SNAPSHOTS_TO_SAVE", "").strip()
+if _save_env:
+    _want = {int(x) for x in _save_env.replace(";", ",").split(",") if x.strip()}
+    save_rows = np.array([k for k, s in enumerate(snapshots) if int(s) in _want], dtype=np.int64)
+    if save_rows.size == 0 or save_rows[-1] != len(snapshots) - 1:
+        save_rows = np.append(save_rows, len(snapshots) - 1)
+    logger.info("BAQARO_SNAPSHOTS_TO_SAVE: storing {} of {} snapshot rows".format(
+        save_rows.size, len(snapshots)))
+else:
+    save_rows = np.arange(len(snapshots), dtype=np.int64)
+_full_save = save_rows.size == len(snapshots)
+
 # save the arrays to an HDF5 file (no compression, no chunking - maximum write speed)
 with h5py.File(path_file, "w") as file:
-    file.create_dataset("snapshots", data=snapshots)
-    file.create_dataset("redshifts", data=redshifts)
-    file.create_dataset("ages_of_the_universe", data=ages_of_the_universe)
-    file.create_dataset("delta_times_snapshots", data=delta_times_snapshots)
+    file.create_dataset("snapshots", data=snapshots[save_rows])
+    file.create_dataset("redshifts", data=redshifts[save_rows])
+    file.create_dataset("ages_of_the_universe", data=ages_of_the_universe[save_rows])
+    file.create_dataset("delta_times_snapshots", data=delta_times_snapshots[save_rows])
+    file.create_dataset("snapshots_evolved", data=snapshots)   # the full range the run evolved
+    file.attrs["snapshots_saved_subset"] = not _full_save
 
     # saving the main arrays in the [snapshot, halo] order for better access patterns later
     # All arrays already in [snapshot, halo] order — no transpose needed
     # file.create_dataset("halo_masses_all", data=halo_masses_all)
     # bh/Lbol arrays are already sized to n_storage — write them out directly.
-    file.create_dataset("black_hole_masses_all", data=black_hole_masses_all)
-    file.create_dataset("Lbols_all", data=Lbols_all)
+    if _full_save:
+        file.create_dataset("black_hole_masses_all", data=black_hole_masses_all)
+        file.create_dataset("Lbols_all", data=Lbols_all)
+    else:
+        # Row-by-row into preallocated datasets: no in-RAM copy of the subset.
+        _n_col = black_hole_masses_all.shape[1]
+        _d_bh = file.create_dataset("black_hole_masses_all", shape=(save_rows.size, _n_col),
+                                    dtype=black_hole_masses_all.dtype)
+        _d_lb = file.create_dataset("Lbols_all", shape=(save_rows.size, _n_col),
+                                    dtype=Lbols_all.dtype)
+        for _k, _row in enumerate(save_rows):
+            _d_bh[_k] = black_hole_masses_all[_row]
+            _d_lb[_k] = Lbols_all[_row]
 
     if subset_mask is not None:
         # Subset metadata so downstream tools can:
@@ -1306,6 +1514,8 @@ with h5py.File(path_file, "w") as file:
     file.create_dataset("parameters/growth_sum_max", data=growth_sum_max)
     file.create_dataset("parameters/rad_efficiency", data=rad_efficiency_0)
     file.create_dataset("parameters/rad_efficiency_model", data=rad_efficiency_model)
+    file.create_dataset("parameters/adaf_eta_crit", data=adaf_eta_crit)   # 0.0 = off
+    file.create_dataset("parameters/adaf_mass_budget", data=adaf_mass_budget)
     file.create_dataset("parameters/nbound_threshold", data=nbound_threshold)
     file.create_dataset("parameters/halo_filtering_mode", data=halo_filtering_mode)
 
@@ -1329,6 +1539,7 @@ with h5py.File(path_file, "w") as file:
     # exactly how this run was produced: identity tokens + the 6 params + git
     # revision + the full BAQARO_* env snapshot.
     write_run_provenance(file, {
+        **halo_rate_patch_fields(path_out, name_file_halos),
         "engine": "main_evolution",
         "simulation_name": simulation_name,
         "max_snap": int(max_snap),
@@ -1336,6 +1547,7 @@ with h5py.File(path_file, "w") as file:
         "erdf_model": erdf_model,
         "fold_subhalo_mass": bool(fold_subhalo_mass),
         "merger_delay_mode": merger_delay_mode,
+        "halo_mass_def": halo_mass_def,
         "tdyn_fraction_default": float(tdyn_fraction_default),
         "nbound_threshold": int(nbound_threshold),
         "halo_filtering_mode": halo_filtering_mode,
@@ -1348,6 +1560,8 @@ with h5py.File(path_file, "w") as file:
         "accretion_on": bool(accretion_on),
         "rad_efficiency_model": rad_efficiency_model,
         "rad_efficiency_0": float(rad_efficiency_0),
+        "adaf_eta_crit": float(adaf_eta_crit),
+        "adaf_mass_budget": adaf_mass_budget,
         "time_step_for_accretion_Myr": float(time_step_for_accretion),
         "logtcoherence": float(logtcoherence),
         "log_eta_mean_0": float(erdf_params_dict["log_eta_mean_0"]),
@@ -1400,9 +1614,7 @@ if catalog_builder is not None:
     # boxsize as Mpc/h instead, multiply V_sim by 1/h^3 ~ 3.2 (h~0.681).
     V_sim_Mpc3 = float(boxsize) ** 3
 
-    catalog_path = os.path.join(
-        path_out, "evolution", f"merger_catalog_{name_file}.hdf5",
-    )
+    catalog_path = _catalog_path_planned           # run_identity.merger_catalog_file, checked at startup
     # All masses below are in Msun, all volumes in Mpc^3 (no astropy units in
     # the file itself -- matches the convention used by bh_evolution_*.hdf5
     # and the halo-history .npy files; downstream consumers attach units on

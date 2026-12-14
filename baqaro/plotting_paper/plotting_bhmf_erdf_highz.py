@@ -80,9 +80,11 @@ from baqaro.obs_data.erdf_obs_data import (
     data_erdf_global, data_erdf_samples,
 )
 from baqaro.plotting_paper.fiducial_data import (
-    name_file, name_file_variants, path_out, boxsize, snapshot_index_for_redshift,
+    run_identity, run_identity_variants, run_identity_highz_fullcat, path_out, boxsize,
+    snapshot_index_for_redshift,
 )
 from baqaro.plotting_paper import plot_config
+from baqaro.plotting_common.load_data_to_plot import apply_jump_cut
 from baqaro.plotting_paper.plot_config import (
     z_scalar_mapper, bhmf_obs_marker,
 )
@@ -99,7 +101,9 @@ V_SIM = float(boxsize) ** 3
 # `mass_function_auto` with an error band, 51 bins, not a bare histogram.
 MIN_MASS_BH, MAX_MASS_BH, N_BINS_BH = 1e6, 1e11, 51
 Z_TOL = 0.3          # fuzzy label-redshift match for the obs overlays
-UL_ARROW_DEX = 0.25  # length of the M_BH upper-limit arrows (Matthee/Taylor)
+UL_ARROW_DEX = 0.25  # length of the M_BH upper-limit arrows (JWST broad-line sets)
+# JWST broad-line (virial, broad-Halpha) BHMFs drawn as M_BH upper limits.
+JWST_UL_SOURCES = ("Matthee", "Taylor", "Geris", "Fei")
 # Obs sources are keyed in data_bhmf_global under NON-numeric keys too
 # ('Matthee24_5.0', 'Taylor25_4.0', ...), so match on the label's z=<float>
 # rather than on the exact key, exactly as plotting_bhmf_highz does, and give
@@ -110,6 +114,8 @@ OBS_Z_RANGE = {
     "Wu": r"$z \simeq 6$",
     "Matthee": r"$4 < z < 5.5$",
     "Taylor": r"$3.5 < z < 6$",
+    "Geris": r"$3 < z < 5$",
+    "Fei": r"$4.5 < z < 7$",
 }
 # ERDF binning: 0.3-dex bins on EXACTLY He+2024's grid (centres -2.00, -1.70, ...,
 # verified to 2e-16). Lai+2024 is on a 0.1833-dex grid; both are densities per dex,
@@ -126,44 +132,68 @@ E_LO, E_HI, E_NB = -2.15, 2.35, 15
 MIN_RAW = 8
 
 
-def _variant_path(suffix_tag):
-    """Physics-variation run: token APPENDED at the end (physics_toggle_suffix).
-
-    ⚠ Built on `name_file_variants` (the K22 SUBSAMPLE forward run), NOT on the
-    fiducial `name_file` (now the MULTINODE full catalogue): the physics-toggle
-    variants were only ever launched on the subsample. So the fiducial curve is
-    multinode (shot-noise-free) while the tau0/tau7/constant-eps overlays are the
-    subsample runs — the physics differences (e.g. tau7 reaching log M ~ 14)
-    dwarf the sampling difference.
+def _complete(p):
+    """True if the run file exists, opens and is complete.
 
     ⚠ Existence is NOT enough. A run that is still WRITING its HDF5 leaves a file
     on disk that is (a) locked, so h5py raises BlockingIOError, and (b) incomplete,
     so reading it with locking disabled would plot garbage. So: openable AND
     complete ('redshifts' present) or it is treated as ABSENT.
     """
-    nf = f"{name_file_variants}_{suffix_tag}"
-    p = os.path.join(path_out, "evolution", f"bh_evolution_{nf}.hdf5")
     if not os.path.exists(p):
-        return p, False
+        return False
     try:
         with h5py.File(p, "r") as _f:
-            ok = "redshifts" in _f and "black_hole_masses_all" in _f
+            return "redshifts" in _f and "black_hole_masses_all" in _f
     except (OSError, BlockingIOError):
         print(f"  ⚠ {os.path.basename(p)} exists but is locked/incomplete "
               f"(a run is still writing it) — treating as MISSING.")
-        return p, False
-    return p, ok
+        return False
 
 
-path_fid = os.path.join(path_out, "evolution", f"bh_evolution_{name_file}.hdf5")
-path_tau0, has_tau0 = _variant_path("tau0")
-path_tau7, has_tau7 = _variant_path("tau7")
-path_radc, has_radc = _variant_path("radeff_constant")
+# Which runs the curves come from. Preferred: the FULL-CATALOGUE forward runs to
+# z ~ 4 (`fiducial_data.run_identity_highz_fullcat`: every halo, weights == 1,
+# max_snap 51), for the fiducial AND the physics variants, so no curve carries
+# subsample shot noise at the massive end. A run that does not exist falls back
+# to the previous source, and the source of every curve is printed:
+#   fiducial  -> `run_identity` (the paper population run, multinode full catalogue)
+#   variants  -> `run_identity_variants` (the K22 subsample runs)
+# BAQARO_PAPER_BHMF_ERDF_FULLCAT=0 skips the full-catalogue z~4 runs entirely.
+# Each variant is an identity of its run (`_tau0` / `_radeff_constant` physics toggles, `_tau7`
+# a parameter override) and its path comes from the identity (bounded names, pre-rule files
+# resolved; utils/run_identity.py).
+USE_FULLCAT_Z4 = os.environ.get("BAQARO_PAPER_BHMF_ERDF_FULLCAT", "1").strip().lower() \
+    not in ("0", "false", "no", "off")
 
-print(f"fiducial     : {os.path.basename(path_fid)}")
-print(f"tau_coh=0    : {'FOUND' if has_tau0 else 'MISSING'}  {os.path.basename(path_tau0)}")
-print(f"tau=10 Myr   : {'FOUND' if has_tau7 else 'MISSING'}  {os.path.basename(path_tau7)}")
-print(f"constant eps : {'FOUND' if has_radc else 'MISSING'}  {os.path.basename(path_radc)}")
+
+#: variant tag -> the identity field that carries it (tau7 moves a registered bestfit's logtcoherence)
+_VARIANT_FIELD = {"tau0": "physics_suffix", "radeff_constant": "physics_suffix", "tau7": "param_override_suffix"}
+
+
+def _variant(ident, suffix_tag):
+    return ident.replace(**{_VARIANT_FIELD[suffix_tag]: f"_{suffix_tag}"}) if suffix_tag else ident
+
+
+def _run_path(suffix_tag, fallback_identity):
+    """(path, found, source) for one curve; suffix_tag "" is the fiducial."""
+    if USE_FULLCAT_Z4:
+        p = _variant(run_identity_highz_fullcat, suffix_tag).forward_run_file(path_out)
+        if _complete(p):
+            return p, True, "full catalogue, z<=4"
+    p = _variant(fallback_identity, suffix_tag).forward_run_file(path_out)
+    return p, _complete(p), "fallback"
+
+
+path_fid, has_fid, src_fid = _run_path("", run_identity)
+path_tau0, has_tau0, src_tau0 = _run_path("tau0", run_identity_variants)
+path_tau7, has_tau7, src_tau7 = _run_path("tau7", run_identity_variants)
+path_radc, has_radc, src_radc = _run_path("radeff_constant", run_identity_variants)
+
+for _lab, _p, _ok, _src in (("fiducial", path_fid, has_fid, src_fid),
+                            ("tau_coh=0", path_tau0, has_tau0, src_tau0),
+                            ("tau=10 Myr", path_tau7, has_tau7, src_tau7),
+                            ("constant eps", path_radc, has_radc, src_radc)):
+    print(f"{_lab:13s}: {'FOUND' if _ok else 'MISSING'} [{_src}]  {os.path.basename(_p)}")
 
 
 def _read(path, z_target):
@@ -175,6 +205,9 @@ def _read(path, z_target):
         M = f["black_hole_masses_all"][i]
         L = f["Lbols_all"][i]
         w = f["subset/weights"][:] if "subset/weights" in f else np.ones_like(M, float)
+        # the jump cut (BAQARO_JUMP_CUT): flagged tracks read 0 from their jump on
+        ids = f["subset/subset_indices"][:] if "subset/subset_indices" in f else np.arange(M.size)
+        apply_jump_cut([M, L], ids, int(snaps[i]) if snaps is not None else i)
     alive = M > 0
     Ms = M[alive].astype(np.float64)
     Ls = L[alive].astype(np.float64)      # Lsun
@@ -347,13 +380,14 @@ for zt in REDSHIFTS:
             continue
         token_ul = obs.label.split("+")[0].split()[0]
         marker = bhmf_obs_marker(obs.label)
-        # JWST broad-line AGN (Matthee+2024 LRDs, Taylor+2025 BLAGN): their virial
-        # M_BH are UPPER BOUNDS on the true BH mass — the broad Halpha can be
-        # contaminated by outflows/host and the single-epoch calibration is
-        # uncertain at these luminosities — so the true mass lies to the LEFT of
-        # the plotted point. Drawn exactly as the LRDs are in plotting_qlf:
-        # a fixed-length 0.5 dex annotate arrow (not a matplotlib caret).
-        _is_upper_limit = token_ul in ("Matthee", "Taylor")
+        # JWST broad-line AGN (JWST_UL_SOURCES: Matthee+24, Taylor+25, Geris+26,
+        # Fei+26): their virial M_BH are UPPER BOUNDS on the true BH mass — they
+        # assume the broad Halpha traces virialised gas, which is unclear for
+        # JWST AGN / LRDs (outflows, host contamination, scattering-broadened
+        # lines), and the single-epoch calibration is uncertain at these
+        # luminosities — so the true mass lies to the LEFT of the plotted point.
+        # Drawn as a fixed-length annotate arrow (not a matplotlib caret).
+        _is_upper_limit = token_ul in JWST_UL_SOURCES
         # Clip non-finite / unbounded lower bars (a bin consistent with zero has
         # err >= Phi -> log10 of a negative -> -inf -> matplotlib draws a spike to
         # the axis edge; that was the log M ~ 10.6 artifact).
@@ -509,8 +543,12 @@ for zt in REDSHIFTS:
 
 axL.set_xlabel(r"$\log_{10}(M_{\rm BH}/M_\odot)$")
 axL.set_ylabel(r"$\log_{10}\left[\Phi\,/\,{\rm Mpc^{-3}\,dex^{-1}}\right]$")
-axL.set_xlim(6.8, 11.0)
-axL.set_ylim(-9.5, -3.5)
+# Referee revision: the window extends to the low-mass end so that the JWST
+# low-mass BHMFs (Geris+26 stacks at log M ~ 6.3, Fei+26 from 6.25; their
+# upper-limit arrows reach ~6.0) are on the panel. Previous window: x 6.8-11,
+# y -9.5 to -3.5.
+axL.set_xlim(float(os.environ.get("BAQARO_BHMF_HIGHZ_XMIN", "5.8")), 11.0)
+axL.set_ylim(-9.5, float(os.environ.get("BAQARO_BHMF_HIGHZ_YMAX", "-1.5")))
 axL.minorticks_on()
 
 axR.axvline(0.0, color="0.6", ls=":", lw=1.0, zorder=1)
@@ -544,10 +582,16 @@ if has_tau0:
 if has_tau7:
     style_handles.append(
         Line2D([], [], color="k", ls=":", lw=2.2, label=r"$\tau_{\rm coh}=10$ Myr"))
-# Source-marker legend (one entry per paper, as in the old bhmf_highz figure).
+# Source-marker legend (one entry per paper, as in the old bhmf_highz figure):
+# the pre-JWST quasar sets first, then the JWST broad-line samples, each A-Z.
+def _obs_legend_key(entry):
+    lab = entry[0]
+    return (lab.split("+")[0].split()[0] in JWST_UL_SOURCES, lab)
+
+
 obs_handles = [Line2D([], [], color="0.35", mec="0.35", marker=m, fillstyle="none",
                       ls="none", label=lab)
-               for lab, m in sorted(obs_marker_seen.values(), key=lambda t: t[0])]
+               for lab, m in sorted(obs_marker_seen.values(), key=_obs_legend_key)]
 _leg1 = axL.legend(handles=z_handles + style_handles, loc="lower left",
                    fontsize=11, handlelength=1.6, labelspacing=0.25,
                    borderpad=0.35, frameon=False)

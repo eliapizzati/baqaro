@@ -218,6 +218,56 @@ for _z_taylor in ('4.0', '5.0'):
 
 
 # --------------------------------------------------------------------------
+# BHMF at 3<z<5 from Geris et al. 2026 (MNRAS 545, staf1979; arXiv:2506.22147)
+# "JADES reveals a large population of low-mass black holes at high redshift".
+# Two points from STACKED NIRSpec grating spectra with a broad Halpha component
+# (red star: highest-M_UV stack, L/L_Edd ~ 0.1; gold star: second-highest
+# [OIII]-luminosity stack, L/L_Edd ~ 0.02-0.03). M_BH from Reines & Volonteri
+# 2015 on broad Halpha; Phi = Bouwens+21 UV-LF density of the stacked galaxies
+# spread over an assumed 1.1-dex mass width, assuming every galaxy in the bin
+# hosts a BH of the stack mass (active BHs only; the authors argue the true
+# value is at most ~2x higher). Values from the text (Sec. on the BHMF),
+# checked against the vector figure to <0.006 dex; Phi errors = +/-0.40 dex
+# (cosmic variance, as quoted and plotted). log M errors +/-0.35 / 0.36 dex
+# are not stored (x errors are not used).
+# --------------------------------------------------------------------------
+x_data_geris = np.array([6.26, 6.46])
+y_data_geris = np.log10(np.array([5.7e-3, 6.0e-3]))
+y_err_geris = np.array([0.40, 0.40])
+data_bhmf_global['Geris26_4.0'] = BHMF_data(
+    x_data=x_data_geris, y_data=y_data_geris,
+    errs=[y_err_geris, y_err_geris],
+    label="Geris+2026 (3<z<5) z=4.0")
+
+# --------------------------------------------------------------------------
+# BHMF at 4.5<z<7 from Fei et al. 2026 (ApJ 1003, 244; arXiv:2509.20452)
+# "A GLIMPSE of Intermediate Mass Black Holes in the Epoch of Reionization".
+# Broad-Halpha AGN behind the lensing cluster Abell S1063 (GLIMPSE; NIRSpec
+# G395M), M_BH from the Greene & Ho 2005 Halpha relation. Transcribed from
+# their Table 3 (completeness-corrected Phi, 1e-3 Mpc^-3 dex^-1, symmetric
+# linear errors: Gehrels Poisson + cosmic variance; active BHs only, no
+# duty-cycle correction; lensing-model errors not propagated).
+# Their log M = 5.5 bin (1 dex wide, Phi = 12.70 +/- 6.73 e-3) is DROPPED: with
+# Phi = N_eff/(V dlogM) it implies a ~24x smaller volume than the other three
+# (with their uniform V it would be 1.4 dex lower), which the paper does not
+# explain -- plausibly the magnification-limited volume of the single mu = 23.6
+# object. It is the bin behind their claimed low-mass excess.
+# Registered under the z=5 and z=6 panel keys (single broad z bin), as Taylor+25.
+# --------------------------------------------------------------------------
+x_data_fei = np.array([6.25, 6.75, 7.25])
+_phi_fei = np.array([0.64, 0.50, 0.18]) * 1e-3
+_sig_fei = np.array([0.29, 0.25, 0.11]) * 1e-3
+y_data_fei = np.log10(_phi_fei)
+y_err_up_fei = np.log10(_phi_fei + _sig_fei) - y_data_fei
+y_err_down_fei = y_data_fei - np.log10(_phi_fei - _sig_fei)
+for _z_fei in ('5.0', '6.0'):
+    data_bhmf_global[f'Fei26_{_z_fei}'] = BHMF_data(
+        x_data=x_data_fei, y_data=y_data_fei,
+        errs=[y_err_down_fei, y_err_up_fei],
+        label=f"Fei+2026 (4.5<z<7) z={_z_fei}")
+
+
+# --------------------------------------------------------------------------
 # Active BHMF at z~0 from Schulze & Wisotzki 2010
 # (A&A 516, A87; arXiv:1004.2671) "Low redshift AGN in the Hamburg/ESO
 #  Survey II". RAW 1/Vmax BINNED active BHMF, Table 2, sigma_line column

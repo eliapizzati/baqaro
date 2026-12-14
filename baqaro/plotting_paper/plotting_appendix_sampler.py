@@ -46,14 +46,13 @@ RUN COMMANDS (produce the panel-(b) inputs once, then render). The runs stop at
 z=4 (``BAQARO_MAX_SNAP=50``) so the direct Branch A stays feasible even at the FULL
 production subsample (``BAQARO_SUBSAMPLE_NB=500000`` -> root50 flatN500000, ~12.9M
 halos): z=4 is 0.44x the z=2 sub-step budget, so big-N direct costs ~0.8x the old
-z=2 / N=20000 set. The plotting side defaults its glob to ``fiducial_data.RESOLVED``
+z=2 / N=20000 set. The plotting side defaults its run lookup to ``fiducial_data.RESOLVED``
 (bestfit + ``_g{cap}`` + ``_feffcorr`` + the ``samplerdemo_madau``/``samplerdemo_const``
 notes base) at ``maxsnap_50`` / ``flatN500000``, so a repoint auto-selects the
-matching demo set. For the adopted fiducial (madau+ + feffcorr):
-    env BAQARO_SIM=L2800N10080 BAQARO_MAX_SNAP=50 BAQARO_FOLD_SUBHALO_MASS=1 \
-        BAQARO_MERGER_DELAY_MODE=instant_new BAQARO_BESTFIT_NAME=qcc_ck22final_v1 \
-        BAQARO_USE_SUBSAMPLE=1 BAQARO_SUBSAMPLE_NB=500000 BAQARO_GROWTH_SUM_MAX=6.21 \
-        BAQARO_MADAU_FEFF_CORRECTION=1 BAQARO_NOTES_FILE=samplerdemo_madau \
+matching demo set. For the adopted fiducial (madau+ + feffcorr; the model
+options -- bestfit, trees, cap, f_eff, ADAF -- are the bare defaults):
+    env BAQARO_MAX_SNAP=50 BAQARO_USE_SUBSAMPLE=1 BAQARO_SUBSAMPLE_NB=500000 \
+        BAQARO_NOTES_FILE=samplerdemo_madau \
         python -m baqaro.core_functions.main_evolution            # with sampler (Branch B)
     env ... BAQARO_MADAU_FEFF_CORRECTION=1 \
         BAQARO_NOTES_FILE=samplerdemo_madau_nosampler BAQARO_FORCE_NO_SAMPLER=1 \
@@ -72,7 +71,6 @@ its own `_nosampler` twin. (A constant-eps set for an earlier fiducial lived at
 """
 
 import os
-import glob
 
 import numpy as np
 import h5py
@@ -83,6 +81,8 @@ from baqaro.plotting_paper import plot_config
 from baqaro.plotting_paper.plot_config import plt, z_scalar_mapper
 from baqaro.plotting_common.plot_config import save_fig, maybe_show
 from baqaro.utils.my_dir import get_output_path
+from baqaro.utils.run_catalog import list_products
+from baqaro.utils.run_identity import model_suffix
 from baqaro.core_functions.fast_lognormal_sampler import load_3d_sampler
 # Pinned fiducial identity — so panel (b)'s demo runs default to the SAME
 # bestfit params + growth cap as the adopted fiducial (a repoint moves them too).
@@ -111,7 +111,7 @@ SAMPLER_COLOR = "#EE6677"                          # Tol red for the "with sampl
 #     (Branch A, solid, produced with BAQARO_FORCE_NO_SAMPLER=1). The two arms
 #     must be identical in EVERY respect except the sampler: same params, same
 #     halos, same seed. A single run has nothing to compare against, and if
-#     either arm's glob comes back empty the whole panel degrades to
+#     either arm's lookup comes back empty the whole panel degrades to
 #     an "inputs not found" placeholder (see the `if not gw_s1 or not gn_s1`
 #     branch below) -- it does NOT raise. A missing arm therefore looks like a
 #     rendering glitch rather than an error.
@@ -143,8 +143,7 @@ SAMPLER_COLOR = "#EE6677"                          # Tol red for the "with sampl
 #     constant-eps one. Do not swap them when comparing appendices across
 #     fiducials.
 # ===========================================================================
-_EVO_DIR = os.path.join(str(get_output_path(
-    source=os.environ.get("BAQARO_SOURCE_DIR", "machine_igm"))), "evolution")
+_PATH_OUT = str(get_output_path(source=os.environ.get("BAQARO_SOURCE_DIR", "machine_igm")))
 #
 # The demo run flavour tracks the adopted fiducial's efficiency config:
 #   * feffcorr ON  (madau+, the adopted fiducial) → `samplerdemo_madau_*`
@@ -165,11 +164,9 @@ _DEMO_FEFF = str(_PAPER_RESOLVED.get("BAQARO_MADAU_FEFF_CORRECTION", "0")).strip
 
 
 def _fiducial_gtok():
-    g = float(_PAPER_RESOLVED.get("BAQARO_GROWTH_SUM_MAX", "50.0"))
-    tok = "" if g == 50.0 else ("_g%d" % int(g) if float(g).is_integer() else "_g%g" % g)
-    if _DEMO_FEFF:
-        tok += "_feffcorr"
-    return tok
+    """`[_g{cap}][_feffcorr]` of the fiducial (the one grammar, utils/run_identity.model_suffix;
+    the ADAF token is deliberately left out: the demo runs are matched on cap + f_eff only)."""
+    return model_suffix(float(_PAPER_RESOLVED.get("BAQARO_GROWTH_SUM_MAX", "50.0")), _DEMO_FEFF)
 
 
 _DEMO_BESTFIT = os.environ.get(
@@ -191,26 +188,32 @@ _DEMO_NBTOK = os.environ.get("BAQARO_APPENDIX_SAMPLER_NBTOK",
                              "flatN500000" if _DEMO_FEFF else "flatN20000")
 
 
-def _demo_glob(variant):
-    """Glob for one demo variant ('' | 'seed2' | 'nosampler' | 'nosampler_seed2' | ...).
+def _demo_runs(variant):
+    """Forward runs of one demo variant ('' | 'seed2' | 'nosampler' | 'nosampler_seed2' | ...),
+    found by the identity attributes every run carries (utils/run_catalog), not by a glob on
+    the filename's token order (which a bounded, compacted name no longer keeps; 2026-11-19):
+    notes ``{_DEMO_NOTES_BASE}[_{variant}]``, bestfit ``_DEMO_BESTFIT``, max_snap
+    ``_DEMO_MAXSNAP``, a subset tag containing ``_DEMO_NBTOK``, and ``_DEMO_GTOK`` among the
+    model tokens after the subset tag -- the same selection the glob
+    ``bh_evolution_*maxsnap_{N}_*_{notes}_bestfit_{bf}_sub_*{NB}*{gtok}*.hdf5`` made.
 
-    Trailing `*` before `.hdf5`: the existing demo files encode "nosampler" in
+    Anything may follow ``_DEMO_GTOK``: the existing demo files encode "nosampler" in
     the NOTES token, and a `BAQARO_FORCE_NO_SAMPLER=1` run ALSO appends an
-    automatic `_nosampler` physics-toggle token AFTER `{_DEMO_GTOK}`. The
-    wildcard accepts both naming generations.
+    automatic `_nosampler` physics-toggle token after it. Both naming
+    generations are accepted.
     """
-    mid = (f"_{_DEMO_NOTES_BASE}_{variant}_bestfit_" if variant
-           else f"_{_DEMO_NOTES_BASE}_bestfit_")
-    return (f"bh_evolution_*maxsnap_{_DEMO_MAXSNAP}_*{mid}{_DEMO_BESTFIT}"
-            f"_sub_*{_DEMO_NBTOK}*{_DEMO_GTOK}*.hdf5")
-
-
-_EVO_GLOB_WITH_S1 = _demo_glob("")
-_EVO_GLOB_WITHOUT_S1 = _demo_glob("nosampler")
-_EVO_GLOB_WITH_S2 = _demo_glob("seed2")
-_EVO_GLOB_WITHOUT_S2 = _demo_glob("nosampler_seed2")
-_EVO_GLOB_WITH_S3 = _demo_glob("seed3")
-_EVO_GLOB_WITHOUT_S3 = _demo_glob("nosampler_seed3")
+    if not _DEMO_BESTFIT:               # the glob needed a `_bestfit_{bf}_sub_` token
+        return []
+    notes = f"{_DEMO_NOTES_BASE}_{variant}" if variant else _DEMO_NOTES_BASE
+    hits = []
+    for a in list_products(_PATH_OUT, "forward"):
+        sub = str(a.get("subset_tag") or "")
+        if (str(a.get("notes_file") or "") != notes or str(a.get("bestfit_name") or "") != _DEMO_BESTFIT
+                or str(a.get("max_snap")) != str(_DEMO_MAXSNAP) or _DEMO_NBTOK not in sub):
+            continue
+        if _DEMO_GTOK in str(a["name_file"]).partition(f"_sub_{sub}")[2]:
+            hits.append(a["path"])
+    return hits
 
 
 # ===========================================================================
@@ -492,12 +495,12 @@ def plot_real_evolution_bhmf(ax, ax_res):
     runs on disk, so the table-vs-exact difference is shown on the actual model
     rather than on a synthetic distribution.
     """
-    gw_s1 = glob.glob(os.path.join(_EVO_DIR, _EVO_GLOB_WITH_S1))
-    gn_s1 = glob.glob(os.path.join(_EVO_DIR, _EVO_GLOB_WITHOUT_S1))
-    gw_s2 = glob.glob(os.path.join(_EVO_DIR, _EVO_GLOB_WITH_S2))
-    gn_s2 = glob.glob(os.path.join(_EVO_DIR, _EVO_GLOB_WITHOUT_S2))
-    gw_s3 = glob.glob(os.path.join(_EVO_DIR, _EVO_GLOB_WITH_S3))
-    gn_s3 = glob.glob(os.path.join(_EVO_DIR, _EVO_GLOB_WITHOUT_S3))
+    gw_s1 = _demo_runs("")
+    gn_s1 = _demo_runs("nosampler")
+    gw_s2 = _demo_runs("seed2")
+    gn_s2 = _demo_runs("nosampler_seed2")
+    gw_s3 = _demo_runs("seed3")
+    gn_s3 = _demo_runs("nosampler_seed3")
     if not gw_s1 or not gn_s1:
         ax.text(0.5, 0.5, "panel (b) inputs not found\n"
                 "run main_evolution (see module docstring)",

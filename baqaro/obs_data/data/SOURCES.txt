@@ -19,3 +19,4 @@ m_sigma_m_star/reines_volonteri_2015_agn.tsv
 
 The SDSS DR16Q quasar property catalogue (Wu & Shen 2022, ApJS 263, 42;
 dr16q_prop_May01_2024.fits, ~3.1 GB) is NOT bundled; see qso_obs_data_setup.py.
+

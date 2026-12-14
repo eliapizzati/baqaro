@@ -61,8 +61,10 @@ import sys
 import h5py
 import numpy as np
 
-# Statistic datasets pooled across chunks.
-_POOL_KEYS = ("log_qlfs", "log_bhmfs", "log_cerdfs", "log_qhmfs")
+# Statistic datasets pooled across chunks. Each is a weighted sum over the chunk's halos with the
+# full-N_b weights, so the pooled value is the sum of the chunks' un-logged values.
+_QSO_KEYS = ("log_qlfs", "log_bhmfs", "log_cerdfs", "log_qhmfs")
+_POOL_KEYS = _QSO_KEYS
 STATUS_DONE = 1
 STATUS_FAILED = -1
 
@@ -82,8 +84,17 @@ def _subsample_geometry_from_env():
     return p["N_b"], p["n_bins"], p["log_M_lo"], p["log_M_hi"], p["keep_all_above_log_M"], p["seed"]
 
 
-def training_path(*, notes, max_snap, chunk_id=0, n_chunks=1, source_dir=None):
-    """Full path of a training HDF5, mirroring main_training.py naming.
+def training_path(*, notes, max_snap, chunk_id=0, n_chunks=1, source_dir=None, path_suffix=""):
+    """Full path of a training HDF5 (see :func:`training_identity`)."""
+    ri, path_out = training_identity(notes=notes, max_snap=max_snap, chunk_id=chunk_id, n_chunks=n_chunks,
+                                     source_dir=source_dir)
+    # bounded name (utils/run_identity.py, 2026-11-19), resolved against an existing pre-rule file
+    return ri.training_file(path_out, path_suffix)
+
+
+def training_identity(*, notes, max_snap, chunk_id=0, n_chunks=1, source_dir=None):
+    """Full path of a training HDF5, mirroring main_training.py naming (``path_suffix``: the
+    filename-only ``_part2``-style suffix of ``BAQARO_TRAINING_PATH_SUFFIX``).
 
     Single source of truth for the chunk/combined/reference filenames used by
     this script AND compare_training.py. The constants below (erdf_model,
@@ -111,20 +122,21 @@ def training_path(*, notes, max_snap, chunk_id=0, n_chunks=1, source_dir=None):
         log_M_lo=log_M_lo, log_M_hi=log_M_hi, seed=rng_seed,
         keep_all_above_log_M=keep_all_above, chunk_id=chunk_id, n_chunks=n_chunks,
     )
-    nf = "{}_erdf_{}_maxsnap_{}".format(simulation_name, erdf_model, max_snap)
-    if fold_subhalo_mass:
-        nf += "_foldmass"
-    if merger_delay_mode != "instant_old":
-        nf += "_{}".format(merger_delay_mode)
-    if notes is not None:
-        nf += "_{}".format(notes)
-    nf += f"_sub_{tag}"
-    # Growth-cap + madau-feff tokens (_g before _feffcorr), single canonical
-    # home in utils.sim_config.growth_feff_suffix. Without these the pooler
-    # would derive the uncapped/uncorrected name and fail to find capped or
-    # _feffcorr chunk files.
-    nf += growth_feff_suffix()
-    return os.path.join(path_out, "training", f"training_data_emulation_{nf}.hdf5")
+    # The ONE grammar (utils.run_identity, 2026-11-06): the same chain main_training writes,
+    # including the halo-mass-definition token (BAQARO_HALO_MASS_DEF) the inline chain lacked.
+    from baqaro.utils.run_identity import RunIdentity
+    from baqaro.utils.sim_config import halo_mass_def
+    env_identity = RunIdentity.from_env(subset_tag="", notes_file="")
+    ri = RunIdentity(
+        simulation_name=simulation_name, max_snap=max_snap, erdf_model=erdf_model,
+        fold_subhalo_mass=fold_subhalo_mass, merger_delay_mode=merger_delay_mode,
+        halo_mass_def=halo_mass_def, notes_file=notes, subset_tag=tag,
+        growth_sum_max=env_identity.growth_sum_max,
+        madau_feff_correction=env_identity.madau_feff_correction,
+        adaf_eta_crit=env_identity.adaf_eta_crit, adaf_mass_budget=env_identity.adaf_mass_budget,
+    )
+    assert ri.name_file.endswith(growth_feff_suffix()), (ri.name_file, growth_feff_suffix())   # model tokens agree
+    return ri, path_out
 
 
 def derive_paths_from_env():
@@ -208,6 +220,12 @@ def pool(chunk_paths, combined_path, verbose=True):
     # Build per-chunk DONE param-index (read-only).
     chunk_files = [h5py.File(p, "r") for p in chunk_paths]
     try:
+        # Every chunk must carry the same pooled datasets: a chunk missing one the others carry would
+        # otherwise fail deep in the loop (or, as the seed chunk, silently drop it from the output).
+        carried = [tuple(k for k in _POOL_KEYS if f"runs/{k}" in f) for f in chunk_files]
+        if len(set(carried)) != 1:
+            raise ValueError("pool_chunks: the chunks carry different statistic datasets: "
+                             + "; ".join(f"{os.path.basename(p)}: {list(c)}" for p, c in zip(chunk_paths, carried)))
         done_idx = [_done_param_index(f) for f in chunk_files]
         nstore = [_info_n_storage(f) for f in chunk_files]
         for c, di in enumerate(done_idx):
@@ -289,7 +307,7 @@ def pool(chunk_paths, combined_path, verbose=True):
                         acc = dens if acc is None else acc + dens
                     with np.errstate(divide="ignore"):
                         relog = np.where(acc > 0.0, np.log10(acc), -np.inf)
-                    pooled[k][row] = relog.astype(np.float32)
+                    pooled[k][row] = relog.astype(pooled[k].dtype)
                 new_status[row] = STATUS_DONE
                 n_pooled += 1
 
@@ -299,6 +317,9 @@ def pool(chunk_paths, combined_path, verbose=True):
 
             # Provenance.
             out.attrs["pooled_n_chunks"] = n_chunks
+            # which statistic datasets were SUMMED (any other runs/ dataset is the seed chunk's copy);
+            # absent on files pooled before 2026-11-18
+            out.attrs["pooled_keys"] = np.array(keys_present, dtype="S")
             out.attrs["pooled_from"] = np.array(
                 [os.path.basename(p) for p in chunk_paths], dtype=object
             )
@@ -316,6 +337,14 @@ def pool(chunk_paths, combined_path, verbose=True):
                 g.attrs["pooled_n_rows"] = int(n_pooled)
                 out.attrs["subset_tag"] = _tag          # fix root mirror
                 out.attrs["engine"] = "main_training_pooled"
+                # name_file of the COMBINED identity (it carried the seed chunk's `_chunkKofN`) and its
+                # hash, so the pooled file matches its own (possibly bounded) name (2026-11-19)
+                from baqaro.utils.run_identity import name_hash as _name_hash
+                if "name_file" in g.attrs:
+                    _nf = _re.sub(r"_chunk\d+of\d+(?=_|$)", "", str(g.attrs["name_file"]), count=1)
+                    for _grp in (g, out):
+                        _grp.attrs["name_file"] = _nf
+                        _grp.attrs["name_hash"] = _name_hash(_nf)
             out.flush()
     finally:
         for f in chunk_files:
@@ -350,6 +379,14 @@ def main(argv=None):
             raise SystemExit("missing chunk files:\n  " + "\n  ".join(missing))
     else:
         combined_path, chunk_paths = derive_paths_from_env()
+        # record a compacted combined name in the name index (the chunks were registered by main_training)
+        from baqaro.utils.run_identity import check_basename
+        check_basename(combined_path, extra=len(".tmp"))
+        from baqaro.utils.sim_config import max_snap as _max_snap
+        _ri, _po = training_identity(notes=os.environ.get("BAQARO_NOTES_FILE") or None, max_snap=_max_snap,
+                                     n_chunks=1)
+        if _ri.training_file(_po) == combined_path:
+            _ri.register(_po, combined_path)
 
     pool(chunk_paths, combined_path)
 

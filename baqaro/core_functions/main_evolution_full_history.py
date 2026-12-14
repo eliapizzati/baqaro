@@ -60,7 +60,8 @@ from baqaro.utils.logging import  set_logger
 from baqaro.utils.my_dir import get_input_path_HBT_data, get_output_path
 from baqaro.utils.local_utils import get_mass_resolution_simulation
 from baqaro.utils.my_units import mass_units, halo_mass_units_hbt
-from baqaro.utils.provenance import write_run_provenance
+from baqaro.utils.provenance import write_run_provenance, halo_rate_patch_fields
+from baqaro.utils.run_identity import FH_RNG_SEED_DEFAULT, fh_rng_token
 
 
 
@@ -73,7 +74,14 @@ DEFAULT_SOURCE_DIR = os.environ.get("BAQARO_SOURCE_DIR", "machine_igm")  # site 
 
 # --- Debug and Reproducibility ---
 print_debug_info = True  # Enable verbose mass conservation checks
-rng = default_rng(12345)  # Fixed seed for reproducibility
+# The engine's ONE generator: BH seed masses (spawn_BHs) and the IID accretion draws
+# (Erdf), hence every merger delivery a DRW export reads from this file. Default
+# 12345 (every existing product). BAQARO_FH_RNG_SEED gives another realisation of
+# the model; a non-default seed adds `rng{N}` to the notes label below
+# (utils.run_identity.fh_rng_token) so realisations never share a filename. Unset or
+# empty = the default.
+FH_RNG_SEED = int(os.environ.get("BAQARO_FH_RNG_SEED", "").strip() or FH_RNG_SEED_DEFAULT)
+rng = default_rng(FH_RNG_SEED)
 source_dir = DEFAULT_SOURCE_DIR
 
 
@@ -95,6 +103,7 @@ min_snap = 0
 from baqaro.utils.sim_config import (
     max_snap, env_bool,
     FIDUCIAL_GROWTH_SUM_MAX, FIDUCIAL_MADAU_FEFF_CORRECTION,
+    adaf_eta_crit_from_env, adaf_mass_budget_from_env, adaf_suffix, check_adaf_feff,
 )
 # Halo-data file selection: which precomputed maxsnap halo file to load.
 # Defaults to max_snap (the matching file); override via BAQARO_MAX_SNAP_HALOS
@@ -122,7 +131,19 @@ _DEFAULTS = {
     "logtcoherence":     6.060304,
 }
 
-bestfit_name = os.environ.get("BAQARO_BESTFIT_NAME", None)
+# Default = the adopted fiducial (2026-11-06): an UNSET BAQARO_BESTFIT_NAME resolves to
+# ``fiducial.BESTFIT_NAME``, exactly as every reader does (``load_data_to_plot``,
+# ``RunIdentity.from_env``), so a bare forward run writes the file a bare plot looks for
+# and runs under the registry model check. ``BAQARO_BESTFIT_NAME=""`` (set, empty) is the
+# explicit "no bestfit": the hardcoded defaults above, no ``_bestfit_`` token.
+_bf_env = os.environ.get("BAQARO_BESTFIT_NAME")
+if _bf_env is None:
+    from baqaro.utils.fiducial import BESTFIT_NAME as _FID_BESTFIT_NAME
+    bestfit_name = _FID_BESTFIT_NAME
+    print(f"BAQARO_BESTFIT_NAME unset -> the fiducial {bestfit_name!r} "
+          "(BAQARO_BESTFIT_NAME='' for the hardcoded defaults)")
+else:
+    bestfit_name = _bf_env or None
 _registry_entry = None
 if bestfit_name:
     from baqaro.core_functions.bestfit_registry import BESTFIT_REGISTRY
@@ -183,6 +204,49 @@ if madau_feff_correction:
     print("[MADAU-FEFF FIX] BAQARO_MADAU_FEFF_CORRECTION set: full-history is "
           "exact per-sub-step (already == corrected model) -> physics unchanged; "
           "tagging output filename _feffcorr for pipeline grouping.")
+# ADAF luminosity regime (Habouzit+22; 2026-10-13): BAQARO_ADAF_ETA_CRIT > 0
+# scales every sub-step's L_bol by eta_eff/eta_crit below eta_crit (masses
+# untouched); token `_adaf{eta}` after `_feffcorr`. Same parse/token pair as
+# main_evolution.py. OFF (0) in the fiducial.
+# BAQARO_ADAF_MASS_BUDGET=wind (2026-10-25): mass growth as without ADAF, only the
+# light dimmed; token `_adaf{eta}wind`.
+adaf_eta_crit = adaf_eta_crit_from_env()
+adaf_mass_budget = adaf_mass_budget_from_env()
+# consistent budget + f_eff OFF would bias the table/Branch-C mean growth (review M2).
+check_adaf_feff(adaf_eta_crit, adaf_mass_budget, madau_feff_correction, producer='main_evolution_full_history run')
+if adaf_eta_crit > 0.0:
+    _budget_txt = ("eps_eff in the mass budget too" if adaf_mass_budget == "consistent"
+                   else "WIND budget: mass growth as without ADAF, only the light is dimmed")
+    print(f"[ADAF MODE] BAQARO_ADAF_ETA_CRIT={adaf_eta_crit:g} -> L_bol *= eta/eta_crit for "
+          f"eta < eta_crit (Habouzit+22; {_budget_txt}); "
+          f"tagging output filename '{adaf_suffix(adaf_eta_crit, adaf_mass_budget)}'.")
+if _registry_entry is not None:   # fitted-model vs env check (registry "model" field, 2026-10-25)
+    from baqaro.core_functions.bestfit_registry import check_model_matches_env
+    from baqaro.utils.sim_config import merger_delay_mode as _active_merger_mode
+    from baqaro.utils.sim_config import halo_mass_def as _active_halo_mass_def
+    check_model_matches_env(bestfit_name, _registry_entry, adaf_eta_crit=adaf_eta_crit,
+                            adaf_mass_budget=adaf_mass_budget, merger_delay_mode=_active_merger_mode,
+                            halo_mass_def=_active_halo_mass_def, producer="main_evolution_full_history run")
+# How the full-history engine shapes growth within a snapshot interval
+# (bh_accretion.process_evolution_full_history). "freeze" (default) is the
+# historical Option B: a BH that hits the per-snapshot cap is frozen (eta -> 0,
+# L_bol -> 0) for the rest of the interval. "clipboost": every interval with a
+# draw above BAQARO_FH_CAP_F x eta_c (eta_c = the constant eta that gives exactly
+# the cap over the interval) or that hits the cap has its draws clipped at that
+# ceiling and boosted by one factor so its growth is unchanged
+# (bh_accretion.clipboost_etas). Snapshot-end masses are identical in both
+# modes; within-interval M(t), L_bol(t), eta(t) of those intervals and the
+# snapshot L_bol of those BHs change. Token _capcb{f}.
+fh_cap_mode = os.environ.get("BAQARO_FH_CAP_MODE", "freeze").strip().lower()
+fh_cap_f = float(os.environ.get("BAQARO_FH_CAP_F", "8"))
+if fh_cap_mode not in ("freeze", "clipboost"):
+    raise ValueError(f"BAQARO_FH_CAP_MODE must be 'freeze' or 'clipboost' (got {fh_cap_mode!r})")
+if fh_cap_mode == "clipboost":
+    if fh_cap_f < 1.0:
+        raise ValueError(f"BAQARO_FH_CAP_F must be >= 1 (got {fh_cap_f})")
+    print(f"[CAP MODE] clipboost, f = {fh_cap_f:g}: draws above f x eta_c are clipped and the "
+          "interval boosted (same snapshot-end mass, no spikes, no burst-then-freeze).")
+
 if bestfit_name:
     print(f"  → tagging output filename: _bestfit_{bestfit_name}")
     for _k in ("log_eta_mean_0", "log_eta_mean_evol", "std_0"):
@@ -195,8 +259,9 @@ merger_on = True       # Enable black hole mergers
 
 # --- Fine sub-step history storage (env-gated; default ON for back-compat) ------
 # The fine per-sub-step arrays (n_substeps_total, n_halos) scale as 1/tau_coh and
-# can reach ~1 TB (and are ACCUMULATED in RAM before the vstack write) at short
-# tau_coh -- a hard RAM blocker, not just disk. They are ONLY needed to draw the
+# can reach ~1 TB at short tau_coh. They are streamed to disk one snapshot at a
+# time (see the main loop), so the cost is disk, not RAM (before 2026-09-22 they
+# were accumulated and v-stacked in RAM, ~2x the file size). They are ONLY needed to draw the
 # blocky IID *reference* lightcurve in the methods figure; nothing else reads them.
 # Consumers that need only the snapshot-BOUNDARY accretion-only masses are
 # served instead by a cheap
@@ -229,6 +294,12 @@ if not NONACCRETING_ZERO_RATE:
     notes_file = (notes_file + "_clipfloor") if notes_file else "clipfloor"
     print(f"[NONACC OFF] legacy clip-floor accretion for plateaued halos; output tag -> '{notes_file}'.")
 
+# Engine-seed realisation token (see FH_RNG_SEED above): empty at the default seed.
+_rng_tok = fh_rng_token(FH_RNG_SEED)
+if _rng_tok:
+    notes_file = f"{notes_file}_{_rng_tok}" if notes_file else _rng_tok
+    print(f"[FH RNG] engine generator seed {FH_RNG_SEED}; output tag -> '{notes_file}'.")
+
 # --- Parallelization ---
 parallelize = True
 num_workers = 64
@@ -252,7 +323,8 @@ halo_filtering_mode = "global"  # Options: "local", "global"
 # tdyn_fraction_default is sim-dependent (sim_config.py). 0.20 at
 # L2800N5040, 0.25 at L2800N10080.
 from baqaro.utils.sim_config import (
-    tdyn_fraction_default, fold_subhalo_mass, merger_delay_mode,
+    tdyn_fraction_default, fold_subhalo_mass, merger_delay_mode, halo_mass_def,
+    halo_histories_name,
 )
 
 # --- Halo Subset Selection ---
@@ -360,43 +432,30 @@ redshift_file = os.path.join(path_sim, f"{simulation_name}/output_list.txt")
 path_in = os.path.join(folder_hbt, "OrderedSubSnap_{snap_nr:03d}.hdf5")
 
 # --- Output File Naming ---
-# Matches main_evolution.py convention: {sim}_erdf_{model}_maxsnap_{snap}_6d_{notes}
-# NB: the historical `_6d` token ("6 free parameters") was dropped —
-# it was constant in every name, never varied, and the emulator/chain names had
-# already dropped it. All on-disk products were renamed to match.
-name_file = "{}_erdf_{}_maxsnap_{}".format(
-    simulation_name, erdf_model, max_snap
+# Same grammar as main_evolution.py, through utils.run_identity.RunIdentity: the
+# auto selection tag sits right after the halo tokens (the primary differentiator
+# between full-history versions), notes_file is an optional extra suffix, no subset
+# token, and the cap-mode token (`capcb8`) comes last. `_feffcorr`: the physics
+# here is exact regardless; the token groups this FH run with the corrected-pipeline
+# fast-path runs.
+from baqaro.utils.run_identity import RunIdentity, check_basename, fh_cap_token
+run_identity = RunIdentity(
+    simulation_name=simulation_name, max_snap=max_snap, erdf_model=erdf_model,
+    fold_subhalo_mass=fold_subhalo_mass, merger_delay_mode=merger_delay_mode,
+    halo_mass_def=halo_mass_def,
+    selection_tag=selection_tag, notes_file=notes_file, bestfit_name=bestfit_name,
+    growth_sum_max=growth_sum_max, madau_feff_correction=madau_feff_correction,
+    adaf_eta_crit=adaf_eta_crit, adaf_mass_budget=adaf_mass_budget,
+    fh_cap_token=fh_cap_token(fh_cap_mode, fh_cap_f),
 )
-if fold_subhalo_mass:
-    name_file += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file += "_{}".format(merger_delay_mode)
-# Auto selection tag — the primary differentiator between full-history
-# versions (mode + params). notes_file (optional) is an extra free-form suffix.
-name_file += "_{}".format(selection_tag)
-if notes_file is not None:
-    name_file += "_{}".format(notes_file)
-# Match main_evolution.py / load_data_to_plot.py ordering: _bestfit_<name>
-# AFTER notes_file so the plotting loader resolves the same filename.
-if bestfit_name:
-    name_file += "_bestfit_{}".format(bestfit_name)
+name_file = run_identity.name_file
 
-# Growth-cap mode appends _g<value> so capped runs don't clobber the fiducial.
-# Default 50.0 → no token.
-if growth_sum_max != 50.0:
-    if float(growth_sum_max).is_integer():
-        _g_tok = f"g{int(growth_sum_max)}"
-    else:
-        _g_tok = f"g{growth_sum_max:g}"
-    name_file += f"_{_g_tok}"
-
-# _feffcorr token (the f_eff correction). Physics here is exact regardless;
-# the token groups this FH run with corrected-pipeline (_feffcorr) fast-path runs.
-if madau_feff_correction:
-    name_file += "_feffcorr"
-
-path_file = os.path.join(path_out, "evolution", f"bh_evolution_full_history_{name_file}.hdf5")
-path_log = os.path.join(path_out, "logs", f"bh_evolution_full_history_{name_file}.log")
+# Bounded product names (utils/run_identity.py, 2026-11-19); an existing pre-rule file is resolved, and
+# every output name (with the ".partial" the writer uses) is checked now, not at the save.
+path_file = run_identity.full_history_file(path_out)
+path_log = run_identity.full_history_log(path_out)
+check_basename(path_file, extra=len(".partial"))   # written as <name>.partial, renamed at the end
+check_basename(path_log)
 
 # SYMLINK GUARD (mirrors main_evolution.py). The `_fiducial_` alias layer
 # (scripts/make_fiducial_aliases.py) points symlinks at the settled full-history
@@ -409,6 +468,18 @@ if os.path.islink(path_file):
         "Writing here would follow the link and DESTROY the file it points at "
         "(settled paper product; see evolution/README_FIDUCIAL.txt).\n"
         "Fix: pick a real filename — `fiducial` is an alias token, not a notes label.\n")
+
+# OVERWRITE GUARD (mirrors main_evolution.py). An existing product is never
+# replaced silently; a deliberate re-run sets BAQARO_ALLOW_OVERWRITE=1.
+if os.path.exists(path_file) and not env_bool("BAQARO_ALLOW_OVERWRITE", False):
+    raise SystemExit(
+        f"\n[OVERWRITE GUARD] The output already exists:\n    {path_file}\n"
+        "Set BAQARO_ALLOW_OVERWRITE=1 to replace it, or change the run identity.\n")
+
+# The file is written under this name and renamed into place only once complete,
+# so a crashed or killed run never leaves a truncated product behind a real name.
+path_file_partial = path_file + ".partial"
+run_identity.register(path_out, path_file, path_log)   # no-op unless the name is compacted
 
 logger = set_logger(path_log)
 
@@ -431,13 +502,12 @@ if print_debug_info:
 
 # --- Build File Paths for Precomputed Data ---
 
-name_file_halos = "{}_maxsnap{}_nboundthresh{}_halofilter_{}_tdynfraction_{}".format(
-    simulation_name, max_snap_halos, nbound_threshold, halo_filtering_mode, tdyn_fraction_default
-)
-if fold_subhalo_mass:
-    name_file_halos += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file_halos += "_{}".format(merger_delay_mode)
+# The ONE builder of the halo-product name (sim_config.halo_histories_name, 2026-11-06).
+name_file_halos = halo_histories_name(
+    max_snap_halos, nbound_threshold, halo_filtering_mode, tdyn_fraction_default,
+    simulation_name_=simulation_name, fold_subhalo_mass_=fold_subhalo_mass,
+    merger_delay_mode_=merger_delay_mode, halo_mass_def_=halo_mass_def)
+assert name_file_halos.endswith(run_identity.halo_tokens), (name_file_halos, run_identity.halo_tokens)
 
 name_file_accretion = "accretion_rates_{}".format(name_file_halos)
 name_file_specific_cold_accretion = "specific_cold_accretion_rates_{}".format(name_file_halos)
@@ -492,7 +562,7 @@ if subset_selection_mode is not None:
     # 1. Determine target track IDs based on selection mode
     if subset_selection_mode == "mass_threshold":
         # Select halos above mass threshold (Msun) at final snapshot.
-        # halo_masses_all is in INTERNAL units (= Msun / mass_units), so the
+        # halo_masses_all is in code units (= Msun / mass_units), so the
         # user's Msun input divides by ``mass_units`` only — NOT also by
         # ``halo_mass_units_hbt`` (1e3) which would shift the threshold 1000x.
         final_masses = halo_masses_all[max_snap]
@@ -692,12 +762,36 @@ black_hole_masses_acc_only_all = (
     if not STORE_FINE_HISTORY else None
 )
 
-# Full history lists: one (n_steps_i, n_halos) array per snapshot, v-stacked after the loop.
+def _n_steps_for(i):
+    # Clamp to >=1: when tau_coh > dt, fall through to n_steps=1 (single
+    # coherent draw covering the whole snapshot) rather than int()-truncating
+    # to 0, which would decouple L_bol from mass build (and also break the
+    # division on the next line / np.linspace below).
+    return max(1, int(delta_times_snapshots[i] * 1e3 / time_step_for_accretion))
+
+
+# Fine history: each snapshot's (n_steps_i, n_halos) block is written straight
+# into the (total_steps, n_halos) datasets of the output file as soon as the
+# snapshot is done, then freed. Accumulating the blocks and v-stacking them at
+# the end held the whole fine history in RAM twice (~420 GB for a 208 GB
+# product); streaming keeps only one snapshot's block (a few GB). The datasets
+# are contiguous float32, the same layout and values the v-stack wrote.
 # n_steps_i varies per snapshot because delta_t varies. (Unused in boundaries-only mode.)
-Lbols_full_history = []
-black_hole_masses_full_history = []
-etas_full_history = []
 times_full_history = []
+mass_units_f32 = np.float32(mass_units)
+if STORE_FINE_HISTORY:
+    total_fine_steps = int(sum(_n_steps_for(i) for i in snapshots))
+    fine_file = h5py.File(path_file_partial, "w")
+    fine_datasets = {
+        name: fine_file.create_dataset(
+            f"full_history/{name}", shape=(total_fine_steps, total_number_of_objects),
+            dtype=np.float32)
+        for name in ("Lbols_full_history", "black_hole_masses_full_history", "etas_full_history")
+    }
+    fine_row = 0
+    logger.info("Fine history: {} sub-steps x {} halos, {:.1f} GB on disk, streamed per snapshot".format(
+        total_fine_steps, total_number_of_objects,
+        3 * 4 * total_fine_steps * total_number_of_objects / 1e9))
 
 start_time_bh = time.time()
 
@@ -764,12 +858,8 @@ for i in snapshots:
     logger.info("Snapshot {}, redshift {:.2f}".format(i, redshifts[i]))
     logger.info("Time since last snapshot: {:.2f} Myr".format(delta_times_snapshots[i] * 1e3))
 
-    # Calculate number of sub-steps for accretion.
-    # Clamp to >=1: when tau_coh > dt, fall through to n_steps=1 (single
-    # coherent draw covering the whole snapshot) rather than int()-truncating
-    # to 0, which would decouple L_bol from mass build (and also break the
-    # division on the next line / np.linspace below).
-    n_steps = max(1, int(delta_times_snapshots[i] * 1e3 / time_step_for_accretion))
+    # Calculate number of sub-steps for accretion (>= 1, see _n_steps_for).
+    n_steps = _n_steps_for(i)
     logger.info("Number of sub-steps: {}".format(n_steps))
     logger.info("Actual timestep: {:.2f} Myr (target: {} Myr)".format(
         delta_times_snapshots[i] * 1e3 / n_steps, time_step_for_accretion))
@@ -871,6 +961,10 @@ for i in snapshots:
                 backend=backend,
                 growth_max=growth_sum_max,
                 madau_feff_correction=madau_feff_correction,
+                cap_mode=fh_cap_mode,
+                cap_f=fh_cap_f,
+                adaf_eta_crit=adaf_eta_crit,
+                adaf_mass_budget=adaf_mass_budget,
             )
 
             # Final sub-step → snapshot-level arrays (same as main_evolution.py)
@@ -1002,15 +1096,23 @@ for i in snapshots:
     # ------------------------------------------------------------------
     # STORE FULL HISTORY ARRAYS FOR THIS SNAPSHOT
     # ------------------------------------------------------------------
-    # Append per-snapshot (n_steps_i, n_halos) arrays to lists.
-    # These are v-stacked after the main loop into (total_steps, n_halos).
-    # Boundaries-only mode skips this entirely (the ~1 TB accumulation) — only
-    # the per-snapshot accretion-only boundary masses are kept.
+    # Write this snapshot's (n_steps_i, n_halos) block into rows
+    # [fine_row, fine_row + n_steps_i) of the output datasets, converting M_BH and
+    # L_bol to solar units first (the same float32 multiply the v-stack did), then
+    # free it. Boundaries-only mode skips this entirely — only the per-snapshot
+    # accretion-only boundary masses are kept.
     if STORE_FINE_HISTORY:
-        Lbols_full_history.append(Lbols_full_history_local)
-        black_hole_masses_full_history.append(black_hole_masses_full_history_local)
-        etas_full_history.append(etas_full_history_local)
+        _t_write = time.time()
+        Lbols_full_history_local *= mass_units_f32
+        black_hole_masses_full_history_local *= mass_units_f32
+        _rows = slice(fine_row, fine_row + n_steps)
+        fine_datasets["Lbols_full_history"][_rows] = Lbols_full_history_local
+        fine_datasets["black_hole_masses_full_history"][_rows] = black_hole_masses_full_history_local
+        fine_datasets["etas_full_history"][_rows] = etas_full_history_local
+        fine_row += n_steps
         times_full_history.append(times_full_history_local)
+        del Lbols_full_history_local, black_hole_masses_full_history_local, etas_full_history_local
+        logger.info("Fine history block written in {:.2f}s".format(time.time() - _t_write))
 
 logger.info("END OF BH EVOLUTION ROUTINE")
 logger.info("TOTAL TIME ELAPSED: {:.1f} seconds".format(time.time() - start_time_bh))
@@ -1029,28 +1131,20 @@ if print_debug_info:
 # ==============================================================================
 logger.info("Rescaling to physical units")
 
-mass_units_f32 = np.float32(mass_units)
 black_hole_masses_all *= mass_units_f32
 Lbols_all *= mass_units_f32
 
 # Halo masses: after subsetting these are in-RAM arrays, not mmap
 halo_masses_all = halo_masses_all * mass_units_f32
 
-# Concatenate full history across snapshots:
-#   Per-snapshot arrays are (n_steps_i, n_halos) with varying n_steps_i.
-#   vstack joins them along axis=0 → (total_steps, n_halos).
-#   times is 1-D → plain concatenate.
-# Boundaries-only mode skips this (no fine arrays accumulated); it instead
+# The fine blocks are already on disk (converted as they were written); only the
+# 1-D sub-step time axis is concatenated here. Boundaries-only mode instead
 # converts the snapshot-resolution accretion-only boundary masses to solar units.
 if STORE_FINE_HISTORY:
-    Lbols_global_evolution = np.vstack(Lbols_full_history)
-    black_hole_masses_global_evolution = np.vstack(black_hole_masses_full_history)
-    etas_global_evolution = np.vstack(etas_full_history)
+    if fine_row != total_fine_steps:
+        raise RuntimeError(f"Fine history filled {fine_row} of {total_fine_steps} sub-step rows")
     times_global_evolution = np.concatenate(times_full_history)
-
-    # Convert full history arrays from code units to solar units
-    Lbols_global_evolution *= mass_units_f32
-    black_hole_masses_global_evolution *= mass_units_f32
+    fine_file.close()
 else:
     black_hole_masses_acc_only_all *= mass_units_f32
 
@@ -1063,7 +1157,9 @@ logger.info("Luminosity array size: {:.2f} GB".format(Lbols_all.nbytes / 1e9))
 
 time_here = time.time()
 logger.info("Saving the arrays to an HDF5 file")
-with h5py.File(path_file, "w") as file:
+# Fine mode appends to the partial file that already holds the streamed
+# full_history/ datasets; boundaries-only mode starts it here.
+with h5py.File(path_file_partial, "a" if STORE_FINE_HISTORY else "w") as file:
     file.create_dataset("snapshots", data=snapshots)
     file.create_dataset("redshifts", data=redshifts)
     file.create_dataset("ages_of_the_universe", data=ages_of_the_universe)
@@ -1098,12 +1194,9 @@ with h5py.File(path_file, "w") as file:
         file.create_dataset("subset_selection/original_targets_new_indices", data=original_targets_new_indices)
 
     if STORE_FINE_HISTORY:
-        # Full history arrays: already in (total_steps, n_halos) layout — consistent
-        # with the global (n_snapshots, n_halos) convention. No transpose needed.
+        # Full history arrays (streamed during the loop): (total_steps, n_halos)
+        # layout — consistent with the global (n_snapshots, n_halos) convention.
         # times_full_history is 1-D (total_steps,) — shared across all halos.
-        file.create_dataset("full_history/Lbols_full_history", data=Lbols_global_evolution)
-        file.create_dataset("full_history/black_hole_masses_full_history", data=black_hole_masses_global_evolution)
-        file.create_dataset("full_history/etas_full_history", data=etas_global_evolution)
         file.create_dataset("full_history/times_full_history", data=times_global_evolution)
     else:
         # Boundaries-only mode: snapshot-resolution accretion-only boundary mass
@@ -1123,6 +1216,10 @@ with h5py.File(path_file, "w") as file:
         file.create_dataset("parameters/sigmaseed", data=sigmaseed)
     file.create_dataset("parameters/time_step_for_accretion", data=time_step_for_accretion)
     file.create_dataset("parameters/growth_sum_max", data=growth_sum_max)
+    file.create_dataset("parameters/cap_mode", data=fh_cap_mode)
+    file.create_dataset("parameters/cap_f", data=fh_cap_f)
+    file.create_dataset("parameters/adaf_eta_crit", data=adaf_eta_crit)   # 0.0 = off
+    file.create_dataset("parameters/adaf_mass_budget", data=adaf_mass_budget)
     file.create_dataset("parameters/rad_efficiency", data=rad_efficiency_0)
     file.create_dataset("parameters/rad_efficiency_model", data=rad_efficiency_model)
     file.create_dataset("parameters/nbound_threshold", data=nbound_threshold)
@@ -1141,6 +1238,7 @@ with h5py.File(path_file, "w") as file:
     # full-history run was produced: identity tokens + selection + the 6 params
     # + git revision + the full BAQARO_* env snapshot.
     write_run_provenance(file, {
+        **halo_rate_patch_fields(path_out, name_file_halos),
         "engine": "main_evolution_full_history",
         "simulation_name": simulation_name,
         "max_snap": int(max_snap),
@@ -1149,6 +1247,7 @@ with h5py.File(path_file, "w") as file:
         "erdf_model": erdf_model,
         "fold_subhalo_mass": bool(fold_subhalo_mass),
         "merger_delay_mode": merger_delay_mode,
+        "halo_mass_def": halo_mass_def,
         "tdyn_fraction_default": float(tdyn_fraction_default),
         "nbound_threshold": int(nbound_threshold),
         "halo_filtering_mode": halo_filtering_mode,
@@ -1167,6 +1266,11 @@ with h5py.File(path_file, "w") as file:
         "rad_efficiency_model": rad_efficiency_model,
         "rad_efficiency_0": float(rad_efficiency_0),
         "time_step_for_accretion_Myr": float(time_step_for_accretion),
+        "cap_mode": fh_cap_mode,
+        "cap_f": float(fh_cap_f),
+        "fh_rng_seed": int(FH_RNG_SEED),
+        "adaf_eta_crit": float(adaf_eta_crit),
+        "adaf_mass_budget": adaf_mass_budget,
         "logtcoherence": float(logtcoherence),
         "log_eta_mean_0": float(erdf_params_dict["log_eta_mean_0"]),
         "log_eta_mean_evol": float(erdf_params_dict["log_eta_mean_evol"]),
@@ -1175,6 +1279,8 @@ with h5py.File(path_file, "w") as file:
         "sigmaseed": float(sigmaseed) if sigmaseed is not None else None,
     })
 
+os.replace(path_file_partial, path_file)
+logger.info("Wrote {}".format(path_file))
 
 logger.info("Time to save the arrays {} seconds".format( time.time() - time_here))
 logger.info("Total time elapsed for the run {} seconds".format( time.time() - start_time_global))

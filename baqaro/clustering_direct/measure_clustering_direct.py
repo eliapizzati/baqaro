@@ -60,11 +60,11 @@ import h5py
 from baqaro.plotting_common.load_data_to_plot import (
     path_file,
     load_simulation_metadata,
-    simulation_name,
     source_dir,
     snapshot_index_for_redshift,
 )
-from baqaro.utils.my_dir import get_input_path_HBT_data, get_output_path
+from baqaro.utils.my_dir import get_output_path
+from baqaro.core_functions.hbt_catalogue import read_positions
 from baqaro.clustering_direct.cache_provenance import (
     provenance_dict, require_full_catalogue,
 )
@@ -130,37 +130,12 @@ def gather_positions(true_snap, global_ids, box=BOX_CMPC):
     """Return (3, N) h-free comoving-Mpc positions for the given GLOBAL track ids.
 
     ``global_ids`` are TrackIds into the full catalogue (row == TrackId in each
-    OrderedSubSnap file). We read ``Subhalos/ComovingAveragePosition`` at the TRUE
-    snapshot number. Small samples use an h5py fancy read; large samples read the
-    whole (N,3) dataset once and index in memory (cheaper than millions of
-    scattered reads).
+    OrderedSubSnap file), read at the TRUE snapshot number through
+    ``core_functions.hbt_catalogue.read_positions`` (small samples: one h5py fancy
+    read; large ones: the whole (N,3) dataset once, indexed in memory).
     """
-    template = os.path.join(
-        get_input_path_HBT_data(source_dir), simulation_name,
-        "HBT_compressed", "OrderedSubSnap_{snap_nr:03d}.hdf5",
-    )
-    path = template.format(snap_nr=int(true_snap))
-    global_ids = np.ascontiguousarray(global_ids)
-    with h5py.File(path, "r", rdcc_nbytes=256 * 1024 * 1024, rdcc_nslots=10007) as f:
-        dset = f["Subhalos/ComovingAveragePosition"]      # (N, 3) float64
-        N = dset.shape[0]
-        if global_ids.max() >= N:
-            raise ValueError(
-                f"global id {global_ids.max()} >= N_subhalos {N} at snap {true_snap} "
-                "— sample contains halos not yet born at this snapshot.")
-        # Heuristic: h5py fancy reads are per-selection and get slow for many
-        # rows, so only use them for small samples (quasars); for large samples
-        # (galaxies) a single sequential read of the whole (N,3) dataset + an
-        # in-memory index is much faster than millions of scattered reads.
-        if global_ids.size <= 500_000:
-            pos = np.asarray(dset[global_ids])            # (Nsel, 3), sorted ids
-        else:
-            full = np.asarray(dset[:])                    # (N, 3) sequential read
-            pos = full[global_ids]
-            del full
-    # wrap into [0, box) for safety, then to (3, N)
-    pos = np.mod(pos, box)
-    return np.ascontiguousarray(pos.T)                    # (3, Nsel)
+    pos = read_positions(true_snap, np.ascontiguousarray(global_ids), source=source_dir)
+    return np.ascontiguousarray(np.mod(pos, box).T)     # (3, Nsel)
 
 
 def build_sample_positions(loader, subset_indices, col, true_snap, mask):

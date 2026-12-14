@@ -27,14 +27,30 @@ import numpy as np
 def bestfit_of(name_file):
     """Extract the ``_bestfit_<name>`` model token from a run's name_file (the
     piece that identifies the physical model, independent of the subset tag /
-    subsample-vs-multinode storage). Returns None if absent."""
-    m = re.search(r"_bestfit_(.+?)(?:_sub_|$)", name_file or "")
+    subsample-vs-multinode storage). Returns None if absent.
+
+    For caches stamped before 2026-11-19, which record only the name: the stamp is the
+    run's FULL ``name_file`` (the identity string, never a bounded filename), so the
+    ``_bestfit_`` token is always there. A bounded (compacted) product stem spells it
+    ``_bf_`` (``utils.run_identity.RunIdentity.compact_stem``) and ends in ``_h<hash>``;
+    both are recognised, should such a stem ever be passed. New caches carry the bestfit
+    itself (``prov_source_bestfit``, read by ``source_bestfit``)."""
+    nf = name_file or ""
+    m = re.search(r"_bestfit_(.+?)(?:_sub_|$)", nf)
+    if m is None:
+        m = re.search(r"_bf_(.+?)(?:_sub_|_h[0-9a-f]{10}$|$)", nf)
     return m.group(1) if m else None
 
 
 def source_bestfit(npz):
-    """The bestfit-model token of a cache's source run, or None if unstamped."""
-    if "prov_source_name_file" not in getattr(npz, "files", []):
+    """The bestfit-model token of a cache's source run, or None if unstamped: the
+    recorded ``prov_source_bestfit`` (the run identity's ``bestfit_name``, stamped since
+    2026-11-19), else parsed from the recorded ``prov_source_name_file`` (older caches;
+    the same value for every run with a subset tag, i.e. every cache on disk)."""
+    files = getattr(npz, "files", [])
+    if "prov_source_bestfit" in files:
+        return str(npz["prov_source_bestfit"].item()) or None
+    if "prov_source_name_file" not in files:
         return None
     return bestfit_of(str(npz["prov_source_name_file"].item()))
 
@@ -43,6 +59,7 @@ def source_bestfit(npz):
 PROV_KEYS = (
     "prov_kind",              # "direct_clustering" | "direct_bias" | "model_bias"
     "prov_source_name_file",  # full name_file of the source forward run (encodes everything)
+    "prov_source_bestfit",    # its bestfit key (the run identity's field; "" for none), since 2026-11-19
     "prov_subset_tag",        # subset tag ("" for full-sim)
     "prov_full_catalogue",    # bool: source had unit weights (direct pair counting valid)
     "prov_requires_full_cat", # bool: this measurement is only meaningful on a full catalogue
@@ -74,11 +91,12 @@ def provenance_dict(kind, loader, requires_full_cat):
     """Stamp to merge into a measurement's ``np.savez(...)`` — records the exact
     source forward run so the cache is self-identifying."""
     from baqaro.plotting_common.load_data_to_plot import (
-        name_file, subset_tag,
+        name_file, run_identity, subset_tag,
     )
     return {
         "prov_kind": kind,
         "prov_source_name_file": name_file,
+        "prov_source_bestfit": run_identity.bestfit_name or "",
         "prov_subset_tag": subset_tag or "",
         "prov_full_catalogue": bool(is_full_catalogue(loader)),
         "prov_requires_full_cat": bool(requires_full_cat),

@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use BAQARO, please cite the MNRAS paper below; if you use the data products, also cite their Zenodo DOI."
+title: "BAQARO"
+version: "1.0.0"
+license: MIT
+repository-code: "https://github.com/eliapizzati/baqaro"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25164939"
+    description: "BAQARO data products (Zenodo)"
+authors:
+  - family-names: Pizzati
+    given-names: Elia
+  - family-names: Hennawi
+    given-names: Joseph F.
+  - family-names: Schaye
+    given-names: Joop
+preferred-citation:
+  type: article
+  title: "BAQARO: Tracing Stochastic Black Hole Growth Histories and Quasar Lightcurves in a Cosmological Context"
+  authors:
+    - family-names: Pizzati
+      given-names: Elia
+    - family-names: Hennawi
+      given-names: Joseph F.
+    - family-names: Schaye
+      given-names: Joop
+  journal: "Monthly Notices of the Royal Astronomical Society"
+  year: 2026
+  doi: "10.1093/mnras/stag2348"

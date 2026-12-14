@@ -45,6 +45,8 @@ import os
 # instead WOULD: its simulation_name/max_snap aliases are env-derived at import,
 # which is exactly the ordering trap the pinning below exists to avoid.)
 from baqaro.utils import fiducial as _fid
+from baqaro.utils import fiducial_paths as _fp
+from baqaro.utils.run_identity import RunIdentity
 
 
 # ---------------------------------------------------------------------------
@@ -55,17 +57,20 @@ from baqaro.utils import fiducial as _fid
 # (i.e. full-sim legacy production output).
 # ---------------------------------------------------------------------------
 # THE ADOPTED FIDUCIAL: L2800N10080 z=0 (snap 144), the joint QLF + cERDF +
-# clustering best fit `qcc_ck22final_v1` (utils/fiducial.BESTFIT_NAME): the
-# per-object cERDF likelihood tempered at T=5000, fitted on the K22 stratified
-# subsample at growth cap g=6.21 (~500x/snap) with the madau f_eff correction ON.
-# Params (bestfit_registry): eta0=-1.235476, eta_evol=0.832736, std0=0.507524,
-# logtcoh=5.894683, logfseed=-6.469369, sigmaseed=0.505643.
+# clustering best fit `qcclfz7_adaf003_K22_v1` (utils/fiducial.BESTFIT_NAME): the
+# radiatively inefficient regime below eta_crit = 0.03 with the unradiated energy
+# carried off by a wind (light dimmed, mass growth unchanged), the per-object cERDF
+# likelihood tempered at T=5000 with the corrected QLF/clustering terms and the z=7
+# QLF, generation-2 merger trees (`instant_new_v2`), K22 stratified subsample at
+# growth cap g=6.21 (~500x/snap) with the madau f_eff correction ON.
+# Params (bestfit_registry): eta0=-1.230071, eta_evol=0.839931, std0=0.496464,
+# logtcoh=5.824241, logfseed=-6.376841, sigmaseed=0.496323.
 # The products, all named from utils/fiducial:
-#   * training HDF5   notes `clean_z0_g6.21_K22_final`
-#   * emulators       notes `clean_z0_g6.21_K22_final_smooth`
-#   * chains          mcmc_notes `ck22final_100k` (MCMC_FIDUCIAL below)
+#   * emulators       notes `adaf003_z0_g6.21_K22_smooth`
+#   * chains          mcmc_notes `adaf003lfz7_100k` (MCMC_FIDUCIAL below)
 #   * population run  the multinode full-catalogue forward run
-#                     (`multinode_root144_v4`, foldmass + instant_new, no notes token)
+#                     (`multinode_root144_v4`, foldmass + instant_new_v2, no notes token)
+#   * full histories  clipboost cap mode (`_capcb8`)
 # Forward run, emulators and chains share one subset geometry (K22) and one cap
 # (g6.21), so no figure mixes two model definitions.
 PAPER_FIDUCIAL = {
@@ -74,8 +79,8 @@ PAPER_FIDUCIAL = {
     # The multinode full-catalogue forward run: the population figures
     # (QLF/cERDF/QHMF/BHMF/clustering/merger/…) read the FULL 2.255-billion-halo
     # catalogue (`multinode_root144_v4`, weights all == 1, no subsample shot
-    # noise) rather than the K22 500k/bin subsample. Same model (qcc_ck22final_v1,
-    # g6.21, feffcorr) — only the halo sampling differs. The run carries no notes
+    # noise) rather than the K22 500k/bin subsample. Same model (the fiducial
+    # bestfit, g6.21, feffcorr, ADAF) — only the halo sampling differs. The run carries no notes
     # token, so BAQARO_NOTES_FILE="". 41 snapshots saved (z=8.68→0);
     # snapshot_index_for_redshift picks the closest + warns on any mis-snap.
     "BAQARO_NOTES_FILE": _fid.PAPER_NOTES_FILE,
@@ -93,6 +98,14 @@ PAPER_FIDUCIAL = {
     # are all _feffcorr, and must never be mixed with uncorrected products. Pinned so an
     # ambient value cannot swap the model unnoticed.
     "BAQARO_MADAU_FEFF_CORRECTION": "1" if _fid.MADAU_FEFF_CORRECTION else "0",
+    # ADAF regime (Habouzit+22): eta_crit = 0.03 in the fiducial (the wind budget
+    # below). Pinned so an ambient BAQARO_ADAF_ETA_CRIT cannot repoint the paper
+    # figures (growth_feff_suffix adds `_adaf{eta}` from it);
+    # BAQARO_PAPER_ADAF_ETA_CRIT=0 addresses a run without the regime.
+    "BAQARO_ADAF_ETA_CRIT": str(_fid.ADAF_ETA_CRIT),
+    # Where the ADAF regime's unradiated energy goes ("consistent" | "wind",
+    # 2026-10-24); "wind" appends `wind` to the `_adaf{eta}` token.
+    "BAQARO_ADAF_MASS_BUDGET": _fid.ADAF_MASS_BUDGET,
 }
 
 
@@ -131,6 +144,15 @@ _MODEL_IDENTITY = {
     "bestfit_name": RESOLVED["BAQARO_BESTFIT_NAME"],
     "growth_sum_max": RESOLVED["BAQARO_GROWTH_SUM_MAX"],
     "feffcorr": RESOLVED["BAQARO_MADAU_FEFF_CORRECTION"],
+    # ADAF regime (`_adaf{eta}`): model identity, so it follows PAPER_FIDUCIAL
+    # (off -> no token, the existing full-history names are unchanged).
+    "adaf_eta_crit": RESOLVED["BAQARO_ADAF_ETA_CRIT"],
+    "adaf_mass_budget": RESOLVED["BAQARO_ADAF_MASS_BUDGET"],
+    # Full-history cap mode token, e.g. `capcb8` for BAQARO_FH_CAP_MODE=clipboost
+    # f=8. A product choice, not model identity: empty by default (the freeze
+    # products); BAQARO_PAPER_FH_CAP_TOKEN=capcb8 addresses the clipboost files
+    # (per-dict hatches BAQARO_PAPER_DC_CAP_TOKEN / BAQARO_PAPER_LC_FH_CAP_TOKEN).
+    "cap_token": os.environ.get("BAQARO_PAPER_FH_CAP_TOKEN", _fid.FH_CAP_TOKEN),
 }
 
 
@@ -139,6 +161,7 @@ _MODEL_IDENTITY = {
 # re-export.  Imported AFTER the env is pinned, so it sees the fiducial.
 # ---------------------------------------------------------------------------
 from baqaro.plotting_common.load_data_to_plot import (  # noqa: E402
+    run_identity,          # the population run's RunIdentity (path_file = run_identity.forward_run_file(path_out))
     path_file,
     path_file_full_history,
     path_out,
@@ -179,10 +202,10 @@ FULL_HISTORY_FIDUCIAL = {
     # trunk on a 71-snapshot (z=2) tree. The firstborn100 z=0 trees span the
     # full 144 snapshots, so the rank-14 backbone has enough mergers to fill
     # the panel.
-    "max_snap": "144",
+    "max_snap": str(_fp.FH_SINGLE_TREE["max_snap"]),
     "foldmass": "1",
-    "merger_delay_mode": "instant_new",
-    "selection_tag": "firstborn100",
+    "merger_delay_mode": RESOLVED["BAQARO_MERGER_DELAY_MODE"],
+    "selection_tag": _fp.FH_SINGLE_TREE["selection_tag"],
     "subset_tag": "",
     # notes_file / bestfit_name / growth_sum_max / feffcorr inherited from
     # PAPER_FIDUCIAL — see _MODEL_IDENTITY.
@@ -198,46 +221,31 @@ def _resolve_fh(key, default):
 FH_RESOLVED = {k: _resolve_fh(k, v) for k, v in FULL_HISTORY_FIDUCIAL.items()}
 
 
+def _build_identity(d):
+    """The forward-run / full-history :class:`RunIdentity` of a token dict (sim, max_snap,
+    foldmass, merger_delay_mode, selection_tag, notes_file, bestfit_name, subset_tag,
+    growth_sum_max, feffcorr, adaf_eta_crit, adaf_mass_budget, cap_token). Product paths
+    come from its methods (bounded names, legacy files resolved; utils/run_identity.py)."""
+    return RunIdentity.from_tokens(dict(d, erdf_model=erdf_model))
+
+
 def _build_name_file(d):
-    """Reproduce load_data_to_plot's name_file token order for a token dict."""
-    # NB: no `_6d` ("6 free parameters") token: it was constant in every name,
-    # never varied, and neither the forward-run nor the emulator/chain names carry it.
-    nf = "{}_erdf_{}_maxsnap_{}".format(d["sim"], erdf_model, d["max_snap"])
-    if d["foldmass"] == "1":
-        nf += "_foldmass"
-    if d["merger_delay_mode"] != "instant_old":
-        nf += "_{}".format(d["merger_delay_mode"])
-    # Full-history selection tag (auto-derived by main_evolution_full_history);
-    # only the FH/duty-cycle dicts carry it. Comes before the optional notes.
-    if d.get("selection_tag"):
-        nf += "_{}".format(d["selection_tag"])
-    if d["notes_file"]:
-        nf += "_{}".format(d["notes_file"])
-    if d["bestfit_name"]:
-        nf += "_bestfit_{}".format(d["bestfit_name"])
-    if d["subset_tag"]:
-        nf += "_sub_{}".format(d["subset_tag"])
-    return nf + _growth_feff_tokens(d)
+    """The forward-run / full-history name for a token dict (see ``_build_identity``).
+
+    One grammar for producers and readers: ``utils.run_identity.RunIdentity`` --
+    this used to re-implement the token chain inline (as did eight other sites),
+    which is how a reader could look for a file that was never written.
+    """
+    return _build_identity(d).name_file
 
 
 def _growth_feff_tokens(d):
-    """`_g{cap}[_feffcorr]` built from a token dict, NOT from the environment.
-
-    Mirrors ``utils.sim_config.growth_feff_suffix`` (which reads the env), but
-    each fiducial dict here describes a DIFFERENT on-disk product and so carries
-    its own cap/f_eff state. For the adopted fiducial the states coincide (the
-    forward run, the emulators and the chains all carry `_g6.21_feffcorr`), but
-    the evolution-side cap must still never leak into the MCMC/emulator name: a
-    BAQARO_PAPER_GROWTH_SUM_MAX override repoints the forward run only, while
-    the emulator identity is set in MCMC_FIDUCIAL.
-    """
-    tok = ""
-    _g = float(d.get("growth_sum_max", "50.0"))
-    if _g != 50.0:
-        tok += "_" + (f"g{int(_g)}" if float(_g).is_integer() else f"g{_g:g}")
-    if str(d.get("feffcorr", "0")).strip().lower() not in ("0", "", "false", "no", "off"):
-        tok += "_feffcorr"
-    return tok
+    """`_g{cap}[_feffcorr][_adaf{eta}[wind]]` built from a token dict, NOT from the
+    environment: each fiducial dict here describes a DIFFERENT on-disk product and so
+    carries its own cap/f_eff state (the evolution-side cap must never leak into the
+    MCMC/emulator name; a BAQARO_PAPER_GROWTH_SUM_MAX override repoints the forward
+    run only, while the emulator identity is set in MCMC_FIDUCIAL)."""
+    return RunIdentity.from_tokens(dict(d, sim="x", max_snap=0, merger_delay_mode="instant_old")).model_suffix
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +255,7 @@ def _growth_feff_tokens(d):
 # were only ever launched on the K22 500k/bin SUBSAMPLE. So a figure that draws a
 # MULTINODE fiducial curve against SUBSAMPLE variation curves (e.g.
 # `plotting_bhmf_erdf_highz`) must build the variant paths from THIS name_file,
-# not from the multinode one. Same model (`qcc_ck22final_v1`, g6.21, f_eff);
+# not from the multinode one. Same model (the fiducial bestfit, g6.21, f_eff, ADAF);
 # only the halo sampling differs (both carry an empty notes token). `_build_name_file`
 # with no selection_tag reproduces the forward-run token order exactly.
 _VARIANTS_SUBSET = {
@@ -260,19 +268,49 @@ _VARIANTS_SUBSET = {
     "notes_file": os.environ.get("BAQARO_PAPER_VARIANTS_NOTES_FILE", ""),
     "bestfit_name": RESOLVED["BAQARO_BESTFIT_NAME"],
     "subset_tag": os.environ.get(
-        "BAQARO_PAPER_VARIANTS_SUBSET_TAG",
-        "root144_flatN500000_K22_logM10.0to15.5_seed42_v3"),
+        "BAQARO_PAPER_VARIANTS_SUBSET_TAG", _fp.K22_SUBSET_TAG),
     "growth_sum_max": RESOLVED["BAQARO_GROWTH_SUM_MAX"],
     "feffcorr": RESOLVED["BAQARO_MADAU_FEFF_CORRECTION"],
+    # `_adaf{eta}[wind]` (the fiducial's token is `_adaf0.03wind`); 0 -> no token.
+    "adaf_eta_crit": RESOLVED["BAQARO_ADAF_ETA_CRIT"],
+    "adaf_mass_budget": RESOLVED["BAQARO_ADAF_MASS_BUDGET"],
 }
-name_file_variants = _build_name_file(_VARIANTS_SUBSET)
+#: The K22 subsample run's identity: a physics variant's path is
+#: ``run_identity_variants.replace(physics_suffix="_nomerge").forward_run_file(path_out)``.
+run_identity_variants = _build_identity(_VARIANTS_SUBSET)
+name_file_variants = run_identity_variants.name_file
 
 
-name_file_full_history_fid = _build_name_file(FH_RESOLVED)
-path_file_full_history_fid = os.path.join(
-    path_out, "evolution",
-    "bh_evolution_full_history_{}.hdf5".format(name_file_full_history_fid),
-)
+# ---------------------------------------------------------------------------
+# FULL-CATALOGUE forward runs to z ~ 4 (`plotting_bhmf_erdf_highz`, 2026-10-22).
+# Every halo (no subsample, no `_sub` token, weights == 1), evolved only to
+# max_snap 51 (z = 3.94, the figure's z=4 snapshot), fiducial plus the physics
+# variants (`_tau0`, `_tau7`, `_radeff_constant`). Stopping at z ~ 4 is what
+# makes the full catalogue affordable for the variants. Model identity follows
+# PAPER_FIDUCIAL; each key is overridable by BAQARO_PAPER_HZ_<KEY>.
+HIGHZ_FULLCAT_FIDUCIAL = {
+    "sim": RESOLVED["BAQARO_SIM"],
+    "max_snap": str(_fp.HIGHZ_FULLCAT_MAX_SNAP),
+    "foldmass": RESOLVED["BAQARO_FOLD_SUBHALO_MASS"],
+    "merger_delay_mode": RESOLVED["BAQARO_MERGER_DELAY_MODE"],
+    "selection_tag": "",
+    "notes_file": "",
+    "bestfit_name": RESOLVED["BAQARO_BESTFIT_NAME"],
+    "subset_tag": "",
+    "growth_sum_max": RESOLVED["BAQARO_GROWTH_SUM_MAX"],
+    "feffcorr": RESOLVED["BAQARO_MADAU_FEFF_CORRECTION"],
+    "adaf_eta_crit": RESOLVED["BAQARO_ADAF_ETA_CRIT"],
+    "adaf_mass_budget": RESOLVED["BAQARO_ADAF_MASS_BUDGET"],
+}
+HZ_RESOLVED = {k: os.environ.get("BAQARO_PAPER_HZ_" + k.upper(), v)
+               for k, v in HIGHZ_FULLCAT_FIDUCIAL.items()}
+run_identity_highz_fullcat = _build_identity(HZ_RESOLVED)
+name_file_highz_fullcat = run_identity_highz_fullcat.name_file
+
+
+run_identity_full_history_fid = _build_identity(FH_RESOLVED)
+name_file_full_history_fid = run_identity_full_history_fid.name_file
+path_file_full_history_fid = run_identity_full_history_fid.full_history_file(path_out)
 
 
 # ---------------------------------------------------------------------------
@@ -298,10 +336,10 @@ path_file_full_history_fid = os.path.join(
 # ---------------------------------------------------------------------------
 DUTY_CYCLE_FIDUCIAL = {
     "sim": "L2800N10080",
-    "max_snap": "40",
+    "max_snap": str(_fp.FH_DUTY_CYCLE["max_snap"]),
     "foldmass": "1",
-    "merger_delay_mode": "instant_new",
-    "selection_tag": "massthr11.5",   # all halos with log M_halo > 11.5 at the root snap
+    "merger_delay_mode": RESOLVED["BAQARO_MERGER_DELAY_MODE"],
+    "selection_tag": _fp.FH_DUTY_CYCLE["selection_tag"],   # all halos with log M_halo > 11.5 at the root snap
     "subset_tag": "",
     # Model identity inherited from PAPER_FIDUCIAL — see _MODEL_IDENTITY.
     **_MODEL_IDENTITY,
@@ -328,13 +366,13 @@ DUTY_CYCLE_FIDUCIAL = {
 # ---------------------------------------------------------------------------
 LIGHTCURVES_HIGHZ_FIDUCIAL = {
     "sim": "L2800N10080",
-    "max_snap": "71",
+    "max_snap": str(_fp.FH_LIGHTCURVES_HIGHZ["max_snap"]),
     "foldmass": "1",
-    "merger_delay_mode": "instant_new",
+    "merger_delay_mode": RESOLVED["BAQARO_MERGER_DELAY_MODE"],
     # The fiducial LC run was produced with selection tag `massthr13.5` (no
     # `_sub` suffix); the tag here must match the file on disk. Override via
     # BAQARO_PAPER_LC_FH_SELECTION_TAG.
-    "selection_tag": "massthr13.5",
+    "selection_tag": _fp.FH_LIGHTCURVES_HIGHZ["selection_tag"],
     "subset_tag": "",
     # Model identity inherited from PAPER_FIDUCIAL — see _MODEL_IDENTITY.
     **_MODEL_IDENTITY,
@@ -349,11 +387,9 @@ def _resolve_lc_fh(key, default):
 LC_FH_RESOLVED = {k: _resolve_lc_fh(k, v)
                   for k, v in LIGHTCURVES_HIGHZ_FIDUCIAL.items()}
 
-name_file_lc_highz_fid = _build_name_file(LC_FH_RESOLVED)
-path_file_lc_highz_fid = os.path.join(
-    path_out, "evolution",
-    "bh_evolution_full_history_{}.hdf5".format(name_file_lc_highz_fid),
-)
+run_identity_lc_highz_fid = _build_identity(LC_FH_RESOLVED)
+name_file_lc_highz_fid = run_identity_lc_highz_fid.name_file
+path_file_lc_highz_fid = run_identity_lc_highz_fid.full_history_file(path_out)
 
 
 def _resolve_dc(key, default):
@@ -363,39 +399,41 @@ def _resolve_dc(key, default):
 
 DC_RESOLVED = {k: _resolve_dc(k, v) for k, v in DUTY_CYCLE_FIDUCIAL.items()}
 
-name_file_duty_cycle_fid = _build_name_file(DC_RESOLVED)
-path_file_duty_cycle_fid = os.path.join(
-    path_out, "evolution",
-    "bh_evolution_full_history_{}.hdf5".format(name_file_duty_cycle_fid),
-)
+run_identity_duty_cycle_fid = _build_identity(DC_RESOLVED)
+name_file_duty_cycle_fid = run_identity_duty_cycle_fid.name_file
+path_file_duty_cycle_fid = run_identity_duty_cycle_fid.full_history_file(path_out)
 
 
 # ---------------------------------------------------------------------------
 # MCMC fiducial (posterior corner figure). Chains are named by the EMULATOR
 # name_file (built by inference/main_mcmc.py — note: NO `_6d` token, NO
 # `_bestfit`) + the active-likelihood combo + optional notes. The adopted
-# fiducial's inference: the `qcc_ck22final_v1` chains — the per-object cERDF at
-# T=5000 — on the cap+f_eff-consistent `clean_z0_g6.21_K22_final_smooth`
-# emulators (mcmc_notes `ck22final_100k`). The per-combo active-likelihood tag
+# fiducial's inference: the `qcclfz7_adaf003_K22_v1` chains — the per-object cERDF at
+# T=5000, corrected QLF/clustering terms, z=7 QLF — on the `adaf003_z0_g6.21_K22_smooth`
+# emulators (mcmc_notes `adaf003lfz7_100k`). The per-combo active-likelihood tag
 # (qlf / qlf+cerdf / ...) is appended by the corner script. Override with
 # BAQARO_PAPER_MCMC_<X>.
-# CONSISTENT with PAPER_FIDUCIAL: this suite's forward run, emulators, and chains
-# ALL live on the SAME K22 subset at the SAME g6.21 cap.
+# CONSISTENT with PAPER_FIDUCIAL: the emulators and chains live on the K22 subset
+# at the g6.21 cap; the population forward run is the full catalogue (PAPER_SUBSET_TAG)
+# of the same model at the same cap.
 # ---------------------------------------------------------------------------
 MCMC_FIDUCIAL = {
     "sim": "L2800N10080",
-    "max_snap": "144",
+    "max_snap": str(_fid.MAX_SNAP),
     "foldmass": "1",
-    "merger_delay_mode": "instant_new",
-    "notes_file_emulation": "clean_z0_g6.21_K22_final_smooth",
-    "subset_tag": "root144_flatN500000_K22_logM10.0to15.5_seed42_v3",
-    # ck22final production 100k chains (the paper corner).
-    "mcmc_notes": "ck22final_100k",
+    "merger_delay_mode": _fid.MERGER_DELAY_MODE,
+    "notes_file_emulation": _fid.NOTES_EMULATION,
+    "subset_tag": _fp.K22_SUBSET_TAG,
+    # The fiducial's production chains (4 x 100k; utils/fiducial.MCMC_NOTES).
+    "mcmc_notes": _fid.MCMC_NOTES,
     # Cap + f_eff CONSISTENT: these emulators WERE trained with the growth cap and
     # the madau f_eff correction, so their name carries both `_g6.21` and
     # `_feffcorr`.
     "growth_sum_max": "6.21",
     "feffcorr": "1",
+    # ADAF regime + budget of the emulators (`_adaf{eta}[wind]` token), from the fiducial.
+    "adaf_eta_crit": str(_fid.ADAF_ETA_CRIT),
+    "adaf_mass_budget": _fid.ADAF_MASS_BUDGET,
 }
 
 
@@ -407,25 +445,26 @@ def _resolve_mcmc(key, default):
 MCMC_RESOLVED = {k: _resolve_mcmc(k, v) for k, v in MCMC_FIDUCIAL.items()}
 
 
+def _build_mcmc_identity(d):
+    """The emulator / chain :class:`RunIdentity` of a token dict (inference/main_mcmc.py's
+    identity: the emulation notes token, no bestfit, model tokens after `_sub_`), through the
+    one grammar. The cap / f_eff / ADAF tokens are keyed on the EMULATOR's training
+    run -- read from this dict, not the env (override with
+    BAQARO_PAPER_MCMC_GROWTH_SUM_MAX / BAQARO_PAPER_MCMC_FEFFCORR). Chains:
+    ``.mcmc_file(path_out, "qlf+cerdf+corr", mcmc_notes)``; emulators: ``.emulator_file(path_out, "qlf")``."""
+    # Emulator names carry no selection / cap-mode token even if the dict has one.
+    tokens = dict(d, notes_file=d["notes_file_emulation"], bestfit_name="", selection_tag="",
+                  cap_token="", erdf_model=erdf_model)
+    return RunIdentity.from_tokens(tokens)
+
+
 def _build_mcmc_name_file(d):
-    """Reproduce inference/main_mcmc.py's emulator/chain name_file (NO `_6d`)."""
-    nf = "{}_erdf_{}_maxsnap_{}".format(d["sim"], erdf_model, d["max_snap"])
-    if d["foldmass"] == "1":
-        nf += "_foldmass"
-    if d["merger_delay_mode"] != "instant_old":
-        nf += "_{}".format(d["merger_delay_mode"])
-    if d["notes_file_emulation"]:
-        nf += "_{}".format(d["notes_file_emulation"])
-    if d["subset_tag"]:
-        nf += "_sub_{}".format(d["subset_tag"])
-    # main_mcmc.py:218-219 appends the same `_g{cap}[_feffcorr]` tokens, but
-    # keyed on the EMULATOR's training run — read them from this dict, not the
-    # env (which carries PAPER_FIDUCIAL's evolution-side cap). Override with
-    # BAQARO_PAPER_MCMC_GROWTH_SUM_MAX / BAQARO_PAPER_MCMC_FEFFCORR.
-    return nf + _growth_feff_tokens(d)
+    """The emulator / chain name of a token dict (see ``_build_mcmc_identity``)."""
+    return _build_mcmc_identity(d).name_file
 
 
-name_file_mcmc = _build_mcmc_name_file(MCMC_RESOLVED)
+run_identity_mcmc = _build_mcmc_identity(MCMC_RESOLVED)
+name_file_mcmc = run_identity_mcmc.name_file
 mcmc_notes = MCMC_RESOLVED["mcmc_notes"]
 mcmc_dir = os.path.join(path_out, "mcmc")
 
@@ -458,7 +497,7 @@ def load_paper_emulators(flags):
     scripts don't pull it in.
     """
     from baqaro.emulation.loading_helpers import load_emulators
-    return load_emulators(str(path_out), name_file_mcmc, flags)
+    return load_emulators(str(path_out), run_identity_mcmc, flags)
 
 
 __all__ = [
@@ -482,6 +521,13 @@ __all__ = [
     "path_file_lc_highz_fid",
     "name_file_lc_highz_fid",
     "name_file_mcmc",
+    "run_identity",
+    "run_identity_variants",
+    "run_identity_highz_fullcat",
+    "run_identity_full_history_fid",
+    "run_identity_duty_cycle_fid",
+    "run_identity_lc_highz_fid",
+    "run_identity_mcmc",
     "mcmc_dir",
     "mcmc_notes",
     "load_paper_emulators",
@@ -521,8 +567,16 @@ def print_fiducial():
         tag = "" if val == DUTY_CYCLE_FIDUCIAL[key] else "  (BAQARO_PAPER_DC override)"
         print(f"    {key} = {val!r}{tag}")
     print(f"    -> path_file_duty_cycle_fid = {path_file_duty_cycle_fid}")
+    print("[plotting_paper] HIGH-Z FULL-CATALOGUE runs (bhmf_erdf_highz):")
+    for key, val in HZ_RESOLVED.items():
+        tag = "" if val == HIGHZ_FULLCAT_FIDUCIAL[key] else "  (BAQARO_PAPER_HZ override)"
+        print(f"    {key} = {val!r}{tag}")
+    print(f"    -> {run_identity_highz_fullcat.forward_run_file(path_out)}")
+    print("       variants: the same identity with physics_suffix _tau0 / _radeff_constant, "
+          "param_override_suffix _tau7")
     print("[plotting_paper] MCMC fiducial (corner figure):")
     for key, val in MCMC_RESOLVED.items():
         tag = "" if val == MCMC_FIDUCIAL[key] else "  (BAQARO_PAPER_MCMC override)"
         print(f"    {key} = {val!r}{tag}")
-    print(f"    -> chains: {mcmc_dir}/mcmc_{name_file_mcmc}_<combo>_{mcmc_notes}.h5")
+    print(f"    -> chains: {run_identity_mcmc.mcmc_file(path_out, 'qlf+cerdf+corr', mcmc_notes)}")
+    print("       (one per likelihood combo: run_identity_mcmc.mcmc_file(path_out, <combo>, mcmc_notes))")

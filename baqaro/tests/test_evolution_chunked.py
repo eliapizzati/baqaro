@@ -117,9 +117,10 @@ def _stats_cfg():
 
 
 def _run_chunk(sim, *, chunk_id, n_chunks, snapshots_to_save, anchors, cfg,
-               accretion_on=False):
+               accretion_on=False, **evolve_kw):
     """Build one chunk's partition + precomp, run evolve_chunk, return the
-    output dict plus the collected anchor catalogue."""
+    output dict plus the collected anchor catalogue. ``evolve_kw`` overrides
+    any evolve_chunk keyword (erdf, time_step_for_accretion, adaf_*...)."""
     subset = build_multinode_partition_subset(
         track_ids=sim["track_ids"], merger_track_ids=sim["mt_merger_ids"],
         resolved_mask=sim["masses"][-1] > 0,   # LastMaxMass at z=0 row
@@ -144,6 +145,14 @@ def _run_chunk(sim, *, chunk_id, n_chunks, snapshots_to_save, anchors, cfg,
         catalog[snap] = dict(track_id=tid.copy(), M_BH=mbh.copy(), Lbol=lbol.copy())
 
     snap_to_zindex = {int(s): iz for iz, s in enumerate(snapshots_to_save)}
+    kw = dict(
+        erdf=None, rng_run=default_rng(0), transfer_function=None,
+        time_step_for_accretion=1.0, accretion_on=accretion_on, merger_on=True,
+        nonaccreting_zero_rate=True, rad_efficiency_0=0.1,
+        rad_efficiency_model="constant", growth_sum_max=50.0,
+        madau_feff_correction=False, logfseed=-3.0, sigmaseed=None,
+    )
+    kw.update(evolve_kw)
     out = evolve_chunk(
         subset_indices=subset_indices, global_to_storage=g2s, n_storage=n_storage,
         halo_masses_all=sim["masses"][:, subset_indices],
@@ -156,12 +165,7 @@ def _run_chunk(sim, *, chunk_id, n_chunks, snapshots_to_save, anchors, cfg,
         n_z=len(snapshots_to_save), anchor_set=set(anchors),
         redshifts=np.linspace(6.0, 0.0, sim["n_snap"]),
         delta_times_snapshots=np.full(sim["n_snap"], 0.1),
-        erdf=None, rng_run=default_rng(0), transfer_function=None,
-        time_step_for_accretion=1.0, accretion_on=accretion_on, merger_on=True,
-        nonaccreting_zero_rate=True, rad_efficiency_0=0.1,
-        rad_efficiency_model="constant", growth_sum_max=50.0,
-        madau_feff_correction=False, logfseed=-3.0, sigmaseed=None,
-        anchor_sink=sink, **cfg,
+        anchor_sink=sink, **kw, **cfg,
     )
     return out, catalog
 

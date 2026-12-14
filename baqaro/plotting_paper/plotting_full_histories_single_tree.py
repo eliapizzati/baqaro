@@ -357,7 +357,9 @@ def plot_combined_lightcurve_and_tree(
     # Time axis: cap at the run's final (lowest) redshift so the axis matches
     # the data extent.
     t_end = cosmo.age(redshifts[-1])
-    mbh_lo, mbh_hi = 4.5, 10.0
+    # L_bol axis from 10^42.5 erg/s (2026-10-26); the M_BH twin axis is tied to it
+    # through L_Edd = M_BH 10^log_csi, so its lower edge is the matching mass.
+    mbh_lo, mbh_hi = my_utils.to_solar(42.5) - nc.log_csi, 10.0
     xlim = (0.1, t_end * 1.02)
 
     # ===== TOP PANEL: MERGER TREE =====
@@ -611,7 +613,7 @@ def plot_combined_lightcurve_and_tree(
                 rasterized=True)
 
     ax_eta.set_ylabel(r"$\log_{10}$ Edd. ratio", labelpad=3)
-    ax_eta.set_ylim(-4.5, 2.0)
+    ax_eta.set_ylim(-5.5, 2.0)
     ax_eta.set_xlabel(r"Cosmic time [Gyr]", labelpad=-1)
     ax_eta.minorticks_on()
 

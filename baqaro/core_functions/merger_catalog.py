@@ -144,6 +144,103 @@ def _decompose_to_binaries(
     dest_indices: np.ndarray,
     src_masses: np.ndarray,
     dest_masses_initial: np.ndarray,
+    max_depth: int = 64,
+) -> dict[str, np.ndarray]:
+    """Vectorised decomposition (2026-09-06); same contract and event order as
+    ``_decompose_to_binaries_ref`` (depth descending, then source mass
+    descending), which is kept as the reference for the equivalence test.
+
+    The Python walk cost 100-300 s per low-redshift snapshot of the 10k K22
+    run (1M events); this does the same in numpy, level by level:
+
+    * chain depth of a source = 0 if its target is not itself a source this
+      snapshot, else 1 + depth(target); found by iterating the target lookup
+      (``max_depth`` passes bound the cost; same-snapshot cycles are broken
+      upstream by the tree finalisation, a leftover cycle just stops at the
+      cap and is recorded with the masses it has by then);
+    * events are processed from the deepest level down. Every event feeding a
+      node sits at a strictly higher level than that node's own outgoing
+      event, so a source's M1 is its own mass plus the inbound deposits of
+      the higher levels, all already known; M2 of an event is the target's
+      base mass, plus inbound deposits from higher levels, plus the earlier
+      same-level deposits into the same target (an exclusive cumulative sum
+      in mass-descending order).
+
+    One deliberate difference from the reference: a node that is both a
+    source and a target this snapshot starts from its SOURCE mass (its mass
+    at snapshot i-1, the physical one for a dying halo), whereas the
+    reference used whichever of the two entries came first in the input.
+    """
+    src = np.asarray(src_indices, dtype=np.int64)
+    dst = np.asarray(dest_indices, dtype=np.int64)
+    ms = np.asarray(src_masses, dtype=np.float64)
+    md = np.asarray(dest_masses_initial, dtype=np.float64)
+    n = src.size
+    empty = {"src_idx": np.empty(0, dtype=np.int64), "dest_idx_at_event": np.empty(0, dtype=np.int64),
+             "M1": np.empty(0, dtype=np.float64), "M2": np.empty(0, dtype=np.float64)}
+    if n == 0:
+        return empty
+
+    # Compact node ids over the union of sources and targets.
+    nodes, inv = np.unique(np.concatenate([src, dst]), return_inverse=True)
+    s_id, d_id = inv[:n], inv[n:]
+    n_nodes = nodes.size
+    # Position of each node as a source (or -1): sources are unique per snapshot
+    # (a halo dies once); if not, the last occurrence wins, as a dict would.
+    src_pos_of_node = np.full(n_nodes, -1, dtype=np.int64)
+    src_pos_of_node[s_id] = np.arange(n)
+    nxt = src_pos_of_node[d_id]                     # event index of the target's own outgoing event, or -1
+    depth = np.zeros(n, dtype=np.int64)
+    has_next = nxt >= 0
+    for _ in range(max_depth):
+        new = np.where(has_next, depth[np.where(has_next, nxt, 0)] + 1, 0)
+        if np.array_equal(new, depth):
+            break
+        depth = new
+
+    # Base mass per node: source mass if the node is a source, else its target mass.
+    base = np.zeros(n_nodes, dtype=np.float64)
+    base[d_id] = md
+    base[s_id] = ms
+    inbound = np.zeros(n_nodes, dtype=np.float64)   # deposits received from higher levels
+
+    order = np.lexsort((-ms, -depth))
+    out_src = src[order]; out_dst = dst[order]
+    out_M1 = np.empty(n, dtype=np.float64); out_M2 = np.empty(n, dtype=np.float64)
+    depth_o = depth[order]; s_o = s_id[order]; d_o = d_id[order]
+    # Level boundaries in the sorted order (depth is non-increasing along it).
+    bounds = np.flatnonzero(np.diff(depth_o) != 0) + 1
+    starts = np.concatenate([[0], bounds]); ends = np.concatenate([bounds, [n]])
+    for a, b in zip(starts, ends):
+        sl = slice(a, b)
+        m1 = base[s_o[sl]] + inbound[s_o[sl]]
+        # exclusive cumulative deposit into the same target within this level,
+        # in the level's (mass-descending) order: stable sort by target.
+        d_lvl = d_o[sl]
+        o2 = np.argsort(d_lvl, kind="stable")
+        d_sorted = d_lvl[o2]; m1_sorted = m1[o2]
+        # Extended precision for the running total: the exclusive within-group
+        # sum is a difference of two large cumulative sums, and in float64 the
+        # cancellation leaves ~1e-8 relative error on a small target late in a
+        # level (the walk it replaces adds sequentially and has none).
+        m1_ld = m1_sorted.astype(np.longdouble)
+        cs = np.cumsum(m1_ld)
+        grp_start = np.concatenate([[True], d_sorted[1:] != d_sorted[:-1]])
+        cs_before_group = np.maximum.accumulate(np.where(grp_start, cs - m1_ld, np.longdouble(-np.inf)))
+        excl = (cs - m1_ld - cs_before_group).astype(np.float64)
+        m2_sorted = base[d_sorted] + inbound[d_sorted] + excl
+        m2 = np.empty_like(m1); m2[o2] = m2_sorted
+        out_M1[sl] = m1; out_M2[sl] = m2
+        np.add.at(inbound, d_lvl, m1)
+    return {"src_idx": out_src, "dest_idx_at_event": out_dst, "M1": out_M1, "M2": out_M2}
+
+
+
+def _decompose_to_binaries_ref(
+    src_indices: np.ndarray,
+    dest_indices: np.ndarray,
+    src_masses: np.ndarray,
+    dest_masses_initial: np.ndarray,
 ) -> dict[str, np.ndarray]:
     """Decompose a snapshot's source->dest pairs into a sequence of binary events.
 
@@ -187,11 +284,19 @@ def _decompose_to_binaries(
         if node not in src_set:
             depth_cache[node] = 0
             return 0
-        # Use iterative chain-walk with cycle detection.
+        # Iterative chain-walk with cycle detection. A cycle (A->B, B->A in
+        # the same snapshot) can only come from an inconsistent tree -- a
+        # delayed merger tree before 2026-09-04 could contain them, and this
+        # loop then never terminated (it hung a run for 5 h at 1.7 TB). Treat
+        # the node that closes the loop as terminal instead.
         path: list[int] = []
+        on_path: set[int] = set()
         cur = node
         while cur in src_set and cur not in depth_cache:
+            if cur in on_path:
+                break  # cycle: cur is where the loop closes; terminal
             path.append(cur)
+            on_path.add(cur)
             nxt = src_to_dest[cur]
             if nxt == cur:
                 break  # self-loop, treat as terminal
@@ -247,3 +352,5 @@ def _decompose_to_binaries(
         "M1": out_M1,
         "M2": out_M2,
     }
+
+

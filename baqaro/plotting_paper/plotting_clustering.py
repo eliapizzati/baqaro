@@ -260,8 +260,8 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
                           f"      env BAQARO_USE_SUBSAMPLE=0 "
                           f"BAQARO_SUBSET_TAG=multinode_root144_v4 \\\n"
                           f"          BAQARO_NOTES_FILE= "
-                          f"BAQARO_BESTFIT_NAME=qcc_ck22final_v1 \\\n"
-                          f"          BAQARO_GROWTH_SUM_MAX=6.21 BAQARO_CLUST_Z=6.1 python -m "
+                          f"BAQARO_BESTFIT_NAME={_FID_BESTFIT} \\\n"
+                          f"          BAQARO_CLUST_Z=6.1 python -m "
                           f"baqaro.clustering_direct.measure_clustering_direct")
                     _dcache = None
         if _dcache is not None:

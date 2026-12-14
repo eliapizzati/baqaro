@@ -21,7 +21,7 @@ import numpy as np
 import emcee
 
 from baqaro.utils.my_dir import get_output_path, get_plots_path
-from baqaro.utils.sim_config import simulation_name, max_snap, fold_subhalo_mass, merger_delay_mode, growth_feff_suffix, FIDUCIAL_NOTES_EMULATION
+from baqaro.utils.sim_config import simulation_name, max_snap, FIDUCIAL_NOTES_EMULATION
 
 
 # ==========================================
@@ -61,18 +61,12 @@ else:
     from baqaro.core_functions.tree_subsample import resolve_subset_tag
     subset_tag = resolve_subset_tag(max_snap)
 
-name_file = "{}_erdf_{}_maxsnap_{}".format(simulation_name, erdf_model, max_snap)
-if fold_subhalo_mass:
-    name_file += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file += "_{}".format(merger_delay_mode)
-if notes_file_emulation is not None:
-    name_file += "_{}".format(notes_file_emulation)
-if subset_tag:
-    name_file += "_sub_{}".format(subset_tag)
-# Growth-cap + madau-f_eff tokens (after _sub_, matching main_training /
-# main_emulation) so chain + emulator lookup resolves the capped/_feffcorr run.
-name_file += growth_feff_suffix()
+# The emulators' / chains' name (mirrors main_mcmc.py through the one grammar,
+# utils.run_identity.RunIdentity): emulation notes, no bestfit, model tokens after `_sub_`.
+from baqaro.utils.run_identity import RunIdentity
+run_identity = RunIdentity.from_env(bestfit_default=None, notes_file=notes_file_emulation or "",
+                                    subset_tag=subset_tag or "")
+name_file = run_identity.name_file
 
 # Short, human-readable tag for FIGURE filenames only. Drops the verbose
 # `_erdf_<model>` and `_sub_<subset_tag>` tokens that make `name_file`
@@ -92,11 +86,9 @@ def active_likelihoods(run):
 
 
 def mcmc_path(run):
-    """Resolve a run's emcee HDF5 chain path (mirrors main_mcmc.py naming)."""
-    fn = f"mcmc_{name_file}_{active_likelihoods(run)}"
-    if run.get("notes"):
-        fn += f"_{run['notes']}"
-    return path_out / "mcmc" / f"{fn}.h5"
+    """Resolve a run's emcee HDF5 chain path (main_mcmc.py's naming: RunIdentity.mcmc_file, bounded and
+    resolved against an existing pre-rule chain; 2026-11-19)."""
+    return Path(run_identity.mcmc_file(path_out, active_likelihoods(run), run.get("notes") or None))
 
 
 def notes_suffix():

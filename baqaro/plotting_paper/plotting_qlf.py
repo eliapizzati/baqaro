@@ -51,6 +51,10 @@ from baqaro.obs_data.qlf_uv_obs_data import (
 )
 from baqaro.obs_data.lrds_agn_obs_data import lrd_qlf_data, bulichi_qlf_data
 from baqaro.obs_data.qlf_obs_data import data_qlf_global_raw as data_qlf_global
+# Per-z faint-end floors of the QLF likelihood, AFTER the env overrides are
+# applied at import (default: the fiducial's 45.0 / 45.5 / 46.0) — shaded in
+# each panel so the figure always shows exactly which luminosities were fitted.
+from baqaro.obs_data.qlf_obs_data import min_Lbol_binned_per_z
 
 # Pinned fiducial run (NOT load_data_to_plot — see plotting_paper/fiducial_data.py).
 from baqaro.plotting_paper.fiducial_data import (
@@ -76,6 +80,11 @@ plot_qlf_global_model = os.environ.get("BAQARO_QLF_PLOT_GLOBAL", "1") == "1"  # 
 # corrected) overlaps the new Matsuoka+23 UV points, so it's hidden by default
 # in the z=7 panel — BAQARO_QLF_SHOW_Z7_BOL=1 to restore it.
 show_z7_bol = os.environ.get("BAQARO_QLF_SHOW_Z7_BOL", "0") == "1"
+# Shade the luminosities excluded from the QLF fit (faint-end cut; the whole z=7
+# panel unless BAQARO_QLF_INCLUDE_Z7=1, matching main_mcmc's default mask).
+shade_unfitted = os.environ.get("BAQARO_QLF_SHADE_UNFITTED", "1") == "1"
+z7_in_fit = os.environ.get("BAQARO_QLF_INCLUDE_Z7", "0") == "1"
+UNFITTED_COLOR = "0.92"
 
 # ------------------------------------------------------------------------------
 # EMULATOR-LADDER PANELS (default: z=7 only).
@@ -158,7 +167,9 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
         }
         # JWST broad-line AGN: marker keyed by survey (was a positional cycle,
         # which made the marker depend on how many sets happen to live at that z).
-        _lrd_markers = {"Greene+24": "p", "Matthee+24": "h"}
+        # All JWST sets are drawn as ordinary points at their published L_bol
+        # (no upper-limit arrows; referee revision).
+        _lrd_markers = {"Greene+26": "p", "Umeda+26": "D", "Matthee+24": "h"}
 
         # (marker, style, label) for the bottom data legend, in draw order.
         _OPEN = dict(mfc="none", mec="0.35", mew=1.0)
@@ -168,7 +179,8 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
             ("o", _FILL, "Shen+20 (bolometric)"),
             ("s", _OPEN, "Kulkarni+19, Niida+20, Schindler+23, Wang+19, Matsuoka+23 (UV)"),
             ("X", _WHITE, "Bulichi+26 (JWST mid-IR)"),
-            ("p", _WHITE, "Greene+24 (JWST broad lines)"),
+            ("p", _WHITE, "Greene+26 (JWST LRDs)"),
+            ("D", _WHITE, "Umeda+26 (JWST LRDs)"),
             ("h", _WHITE, "Matthee+24 (JWST broad lines)"),
         ]
 
@@ -236,12 +248,7 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
                             c=color, mec=color, marker=uv_mk, alpha=0.3, capsize=2,
                             elinewidth=0.8, fillstyle="none", linestyle="none", markersize=4)
 
-            # JWST LRDs (matched by redshift key) — drawn as UPPER LIMITS in
-            # L_bol (leftward arrows): LRD bolometric luminosities are upper
-            # bounds on the intrinsic AGN L_bol (uncertain bolometric
-            # corrections / possible host contamination), so their true L_bol
-            # lies to the left of the plotted point. The arrow is a clean
-            # fixed-length annotate (0.5 dex) rather than a matplotlib caret.
+            # JWST broad-line AGN / LRDs (matched by redshift key), as published.
             if key in lrd_qlf_data:
                 for lrd in lrd_qlf_data[key]:
                     mk = next((m for surv, m in _lrd_markers.items()
@@ -250,14 +257,6 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
                                 fmt=mk, label=lrd.label, markersize=6, capsize=2,
                                 elinewidth=1.0, ecolor=color, alpha=0.8, color="white",
                                 mec=color, markeredgewidth=1.5, linestyle="none", zorder=5)
-                    # Arrow tail sits at the marker (shrinkA=0) so it reads as
-                    # emerging from the point, not detached.
-                    for xi, yi in zip(np.atleast_1d(lrd.x), np.atleast_1d(lrd.data)):
-                        ax.annotate("", xy=(xi - 0.5, yi), xytext=(xi, yi), zorder=4,
-                                    arrowprops=dict(arrowstyle="->", color=color,
-                                                    lw=1.2, alpha=0.85,
-                                                    mutation_scale=11,
-                                                    shrinkA=0, shrinkB=0))
 
             # Bulichi+26 mid-IR AGN (matched by redshift key).
             if key in bulichi_qlf_data:
@@ -266,6 +265,15 @@ with h5py.File(path_file, "r", rdcc_nbytes=512 * 1024 * 1024, rdcc_nslots=10007)
                             fmt="X", label=bul.label, markersize=7, capsize=2,
                             elinewidth=1.0, alpha=0.8, color="white", mec=color,
                             markeredgewidth=1.5, linestyle="none", zorder=5)
+
+            # Luminosities NOT used in the fit (below the per-z faint-end floor;
+            # the whole panel at z=7, masked from the likelihood by default).
+            if shade_unfitted:
+                if key == "7.0" and not z7_in_fit:
+                    ax.axvspan(43.5, 48.35, color=UNFITTED_COLOR, zorder=0, lw=0)
+                elif key in min_Lbol_binned_per_z:
+                    ax.axvspan(43.5, float(min_Lbol_binned_per_z[key]),
+                               color=UNFITTED_COLOR, zorder=0, lw=0)
 
             ax.text(0.05, 0.05, f"$z = {key}$", transform=ax.transAxes,
                     fontweight="bold", color=color, ha="left", va="bottom")

@@ -288,7 +288,6 @@ if __name__ == "__main__":
     from baqaro.utils.sim_config import max_snap
 
     # --- Halo-data variant tokens (must match the training run filename) ---
-    from baqaro.utils.sim_config import fold_subhalo_mass, merger_delay_mode
 
     # --- Subset tag (only meaningful when the training run used BAQARO_USE_SUBSAMPLE=1) ---
     # For the L2800N10080 maxsnap=60 fid3_10k run, the default below matches
@@ -313,42 +312,17 @@ if __name__ == "__main__":
 
 
     # LOAD DATA
-    # Mirror the exact order that main_training.py uses to compose the
-    # output filename: maxsnap -> foldmass -> merger_delay_mode -> notes -> subset_tag.
-    name_file = "{}_erdf_{}_maxsnap_{}".format(
-            simulation_name, erdf_model, max_snap
-            )
-    if fold_subhalo_mass:
-        name_file += "_foldmass"
-    if merger_delay_mode != "instant_old":
-        name_file += "_{}".format(merger_delay_mode)
-
-    if notes_file_training is not None:
-        name_file_training = name_file + "_{}".format(notes_file_training)
-    else:
-        name_file_training = name_file
-
-    if notes_file_emulation is not None:
-        name_file_emulation = name_file + "_{}".format(notes_file_emulation)
-    else:
-        name_file_emulation = name_file
-
-    if subset_tag:
-        name_file_training  += "_sub_{}".format(subset_tag)
-        name_file_emulation += "_sub_{}".format(subset_tag)
-
-    # Growth-cap + madau-f_eff tokens (after _sub_, matching main_training /
-    # main_emulation). Required so these sanity plots load the SAME
-    # _g{cap}/_feffcorr training + emulator products the fiducial pipeline
-    # writes — otherwise they would validate the uncapped / uncorrected
-    # files instead.
-    from baqaro.utils.sim_config import growth_feff_suffix
-    _gf_suffix = growth_feff_suffix()
-    name_file_training  += _gf_suffix
-    name_file_emulation += _gf_suffix
+    # The training file's and the emulators' identity through the one grammar (utils.run_identity.RunIdentity),
+    # as main_training / main_emulation build them (the hand-built chain here lacked `_mdef_`; 2026-11-19).
+    from baqaro.utils.run_identity import RunIdentity
+    _ident = RunIdentity.from_env(bestfit_default=None, notes_file="", subset_tag=subset_tag or "")
+    _ident_training = _ident.replace(notes_file=notes_file_training or None)
+    _ident_emulation = _ident.replace(notes_file=notes_file_emulation or None)
+    name_file_training = _ident_training.name_file
+    name_file_emulation = _ident_emulation.name_file
 
     path_out = get_output_path(source=source_dir)
-    path_file_training = os.path.join(path_out, "training", f"training_data_emulation_{name_file_training}.hdf5")
+    path_file_training = _ident_training.training_file(path_out)
     print(f"Loading training data from: {path_file_training}")
 
 
@@ -382,7 +356,7 @@ if __name__ == "__main__":
 
     # --- LOAD DATA ---
     data = load_training_data(path_file_training)
-    emulators = load_emulators(path_out, name_file_emulation, emulator_flags)
+    emulators = load_emulators(path_out, _ident_emulation, emulator_flags)
 
     # --- SUBSAMPLE TRAINING DATA (for performance plots only, NOT corner plot) ---
     n_total = len(data["params"])

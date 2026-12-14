@@ -1,0 +1,46 @@
+{
+  "upload_type": "software",
+  "title": "BAQARO: semi-empirical model of black hole growth and quasar activity (code)",
+  "creators": [
+    {
+      "name": "Pizzati, Elia",
+      "affiliation": "Center for Astrophysics | Harvard & Smithsonian",
+      "orcid": "0000-0002-9712-0038"
+    },
+    {
+      "name": "Hennawi, Joseph F.",
+      "affiliation": "Department of Physics, University of California, Santa Barbara; Leiden Observatory, Leiden University"
+    },
+    {
+      "name": "Schaye, Joop",
+      "affiliation": "Leiden Observatory, Leiden University"
+    }
+  ],
+  "description": "Source code of BAQARO (Black hole Accretion and Quasar Activity in a Realistic Observational framework), the semi-empirical model of supermassive black hole growth built on the FLAMINGO-10k subhalo merger trees, presented in Pizzati, Hennawi & Schaye (2026, MNRAS).",
+  "license": "mit",
+  "keywords": [
+    "supermassive black holes",
+    "quasars",
+    "semi-empirical model",
+    "FLAMINGO",
+    "merger trees",
+    "emulators"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "10.1093/mnras/stag2348",
+      "relation": "isSupplementTo",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "arXiv:2609.12061",
+      "relation": "isSupplementTo",
+      "scheme": "arxiv"
+    },
+    {
+      "identifier": "10.5281/zenodo.25164939",
+      "relation": "isSupplementedBy",
+      "scheme": "doi"
+    }
+  ]
+}

@@ -29,6 +29,13 @@ STATUS_STARTED = 0
 STATUS_DONE = 1
 STATUS_FAILED = -1
 
+# runs/sobol_index: the position of each row's parameter vector in its design's
+# scrambled Sobol sequence (per design tag; -1 = unknown, i.e. a row written
+# before the column existed). Row bookkeeping ONLY: it is deliberately NOT part
+# of ``params`` or ``config``, so it never enters make_run_id and cannot change
+# a single existing run_id or slow the per-model hash.
+SOBOL_INDEX_UNKNOWN = -1
+
 _CONFIG_EXCLUDE_KEYS = {
     "halo_masses_all",
     "halo_specific_cold_accretion_rates_all",
@@ -71,6 +78,7 @@ _PARAM_ATTR_KEYS = {
     "time_step_for_accretion": "time_step_for_accretion",
     "rad_efficiency_0": "rad_efficiency_0",
     "rad_efficiency_model": "rad_efficiency_model",
+    "adaf_eta_crit": "adaf_eta_crit",       # present in config only when the ADAF regime is on
     "nbound_threshold": "nbound_threshold",
     "halo_filtering_mode": "halo_filtering_mode",
     "tdyn_fraction_default": "tdyn_fraction_default",
@@ -294,7 +302,11 @@ def init_training_file(
             raise ValueError("\n".join(msg_lines))
         elif on_schema_mismatch == "archive_and_recreate":
             ts = time.strftime("%Y%m%d-%H%M%S")
-            archive = f"{path_file}.{ts}.archived.hdf5"
+            from baqaro.utils.run_identity import NAME_MAX, fit_name
+            _base = os.path.basename(path_file)
+            archive = os.path.join(os.path.dirname(path_file),      # bounded (a long name + 30 bytes > NAME_MAX)
+                                   fit_name("", _base[:-len(".hdf5")] if _base.endswith(".hdf5") else _base,
+                                            f".{ts}.archived.hdf5", budget=NAME_MAX))
             print("\n".join(msg_lines))
             print(f"  → archiving existing file to: {archive}")
             os.rename(path_file, archive)
@@ -335,6 +347,13 @@ def init_training_file(
 
         # Params
         ensure_dset(f, "runs/params", shape=(0, len(param_names)), maxshape=(None, len(param_names)), dtype="f8")
+
+        # Sobol sequence index per row (see SOBOL_INDEX_UNKNOWN). Created
+        # ALIGNED to the rows already present so a pre-existing file is
+        # backfilled with -1 rather than growing from (0,) and being padded
+        # with the fill value 0, which is a valid index.
+        _ensure_rowwise_bookkeeping(f, "runs/sobol_index", dtype="i8",
+                                    fill=SOBOL_INDEX_UNKNOWN)
 
         # Outputs (store per run as rows)
         for name, dims in output_datasets.items():
@@ -385,6 +404,86 @@ def write_training_metadata(path_file: str, config: dict):
             f.create_dataset("schema/config_json", data=_json_dumps_sorted(safe_config), dtype=dt)
         else:
             f["schema/config_json"][...] = _json_dumps_sorted(safe_config)
+
+def _read_str_scalar(dset):
+    v = dset[()]
+    return v.decode("utf-8") if isinstance(v, bytes) else str(v)
+
+
+def read_local_bounds(f) -> list | None:
+    """The distinct ``local_box`` sampling boxes recorded in an open training file, or None."""
+    if "schema/local_bounds_json" not in f:
+        return None
+    return json.loads(_read_str_scalar(f["schema/local_bounds_json"]))
+
+
+def write_local_bounds(path_file: str, local_bounds: dict) -> list:
+    """Append ``local_bounds`` to ``schema/local_bounds_json`` (a JSON list of distinct boxes).
+
+    The box is NOT part of the hashed ``config`` (it would change every run_id), so
+    until 2026-10-25 nothing in the file said which box a ``local_box`` row was drawn
+    from, and two batches from different boxes shared run_ids, design tag and Sobol
+    indices -- which `merge_training_parts` could not tell apart (review H3). The
+    runner calls this once per batch; the merge refuses parts whose box list differs.
+    Returns the list after the append.
+    """
+    box = {str(k): [float(v[0]), float(v[1])] for k, v in local_bounds.items()}
+    with h5py.File(path_file, "a") as f:
+        f.require_group("schema")
+        boxes = read_local_bounds(f) or []
+        if box not in boxes:
+            boxes.append(box)
+            payload = json.dumps(boxes, sort_keys=True)
+            if "schema/local_bounds_json" in f:
+                f["schema/local_bounds_json"][...] = payload
+            else:
+                f.create_dataset("schema/local_bounds_json", data=payload,
+                                 dtype=h5py.string_dtype(encoding="utf-8"))
+    return boxes
+
+
+def training_output_paths(path_out: str, name_file, path_suffix: str = "") -> tuple[str, str]:
+    """(path_file, path_log) for a training run.
+
+    ``path_suffix`` (env BAQARO_TRAINING_PATH_SUFFIX in main_training) goes on
+    the FILENAME ONLY. ``name_file`` itself is unchanged and is what enters the
+    hashed config, so a run written to ``..._part2.hdf5`` has the same run_ids,
+    Sobol indices and (seeded) outputs as the same points written to the main
+    file -- which is what lets merge_training_parts fold it back in later as if
+    it had been computed there. Used to run a dependent batch in parallel with
+    the one it would otherwise wait for (two writers cannot share one HDF5).
+
+    ``name_file`` is the run's :class:`~baqaro.utils.run_identity.RunIdentity` (bounded
+    names, resolved against existing files; 2026-11-19) or, for callers that only hold the string, the
+    ``name_file`` itself (the historical full name, which must then fit the filesystem limit).
+    """
+    if path_suffix and not path_suffix.startswith("_"):
+        raise ValueError(f"BAQARO_TRAINING_PATH_SUFFIX must start with '_', got {path_suffix!r}")
+    if hasattr(name_file, "training_file"):
+        return (name_file.training_file(path_out, path_suffix), name_file.training_log(path_out, path_suffix))
+    from baqaro.utils.run_identity import check_basename
+    base = f"training_data_emulation_{name_file}{path_suffix}"
+    return (check_basename(os.path.join(path_out, "training", base + ".hdf5")),
+            check_basename(os.path.join(path_out, "logs", base + ".log")))
+
+
+def _ensure_rowwise_bookkeeping(f: h5py.File, path: str, *, dtype, fill):
+    """Create a per-row bookkeeping dataset aligned to the current row count.
+
+    ``ensure_dset`` would create it at shape (0,); the next append then grows
+    it to ``n+1`` with HDF5's fill value (0) in the first ``n`` slots, which
+    for an index column is indistinguishable from a real index. So on a file
+    that already has rows, create it at the present length filled with
+    ``fill``. No-op if it already exists.
+    """
+    if path in f:
+        return f[path]
+    n = f["runs/run_id"].shape[0] if "runs/run_id" in f else 0
+    d = f.create_dataset(path, shape=(n,), maxshape=(None,), dtype=dtype, chunks=True)
+    if n:
+        d[:] = fill
+    return d
+
 
 def _resize_rowwise(dset, new_n):
     old_n = dset.shape[0]
@@ -447,6 +546,59 @@ def load_existing_run_ids(path_file: str, only_done: bool = True) -> set[str]:
         else:
             return set(run_ids.tolist())
 
+def done_sobol_indices(path_file: str, design_tag: str):
+    """Sorted Sobol indices of the DONE rows of ``design_tag``, or None.
+
+    None means "fall back to count-based continuation": the file has no
+    ``runs/sobol_index`` column, or at least one DONE row of this design has
+    index -1 (written before the column existed). In that case the set of
+    covered indices is simply not knowable, so the caller must keep the legacy
+    ``n_skip = n_done`` behaviour -- a pre-column file is never harmed, it just
+    never gains hole-filling. A new file has no -1 rows and gets the full
+    semantics.
+
+    Index bookkeeping is per design tag, exactly the scope of the old
+    ``n_skip`` accounting; for ``local_box`` it is relative to whichever box
+    the batch sampled, as before.
+    """
+    if not os.path.exists(path_file):
+        return np.empty(0, dtype=np.int64)
+    with h5py.File(path_file, "r") as f:
+        if "runs/sobol_index" not in f or "runs/design" not in f or "runs/status" not in f:
+            return None
+        designs = f["runs/design"][...].astype(str)
+        statuses = f["runs/status"][...]
+        sidx = f["runs/sobol_index"][...]
+    sel = (designs == design_tag) & (statuses == STATUS_DONE)
+    done = sidx[sel]
+    if done.size and (done < 0).any():
+        return None
+    return np.unique(done.astype(np.int64))
+
+
+def plan_sobol_indices(done, n_new: int) -> np.ndarray:
+    """The lowest ``n_new`` non-negative Sobol indices not in ``done``.
+
+    Holes are filled first, then the sequence continues, and exactly ``n_new``
+    points are returned -- so BAQARO_NUM_SIMULATIONS keeps meaning "this many
+    model evaluations" (the walltime contract of the SLURM scripts), and a
+    chunk that lost rows re-converges on the same prefix as its siblings. With
+    no holes this is ``[n_done, n_done + n_new)``, identical to the old
+    ``n_skip`` continuation. A lost block is then recoverable with
+    ``n_new = <gap>`` on the lagging chunk alone.
+    """
+    n_new = int(n_new)
+    if n_new <= 0:
+        return np.empty(0, dtype=np.int64)
+    done = np.unique(np.asarray(done, dtype=np.int64)) if len(done) else np.empty(0, dtype=np.int64)
+    # Every index we could need lies below n_done + n_new.
+    horizon = int(done.size) + n_new
+    covered = np.zeros(horizon, dtype=bool)
+    in_range = done[done < horizon]
+    covered[in_range] = True
+    return np.flatnonzero(~covered)[:n_new].astype(np.int64)
+
+
 # ---------------------------------------------------------------------------
 # Open-file-handle cores (no per-call open/flush/close).
 #
@@ -468,8 +620,14 @@ def append_run_started_f(
     design: str,
     *,
     flush: bool = True,
+    sobol_index: int = SOBOL_INDEX_UNKNOWN,
 ) -> int:
-    """Append a STARTED row into an already-open file. Returns row index."""
+    """Append a STARTED row into an already-open file. Returns row index.
+
+    ``sobol_index`` is the row's position in its design's Sobol sequence
+    (bookkeeping only -- never hashed; see SOBOL_INDEX_UNKNOWN). Written only
+    if the file has the column, so files from before it existed still append.
+    """
     t0 = time.time()
     run_ids = f["runs/run_id"]
     n = run_ids.shape[0]
@@ -487,6 +645,8 @@ def append_run_started_f(
     f["runs/runtime_s"][n] = np.nan
     f["runs/error"][n] = ""
     f["runs/params"][n, :] = np.asarray(params, dtype=np.float64)
+    if "runs/sobol_index" in f:
+        f["runs/sobol_index"][n] = int(sobol_index)
 
     if flush:
         f.flush()
@@ -531,13 +691,15 @@ def append_run_started(
     run_id: str,
     params: np.ndarray,
     design: str,
+    sobol_index: int = SOBOL_INDEX_UNKNOWN,
 ) -> int:
     """
     Appends a new row with status=STARTED. Returns row index.
     Path-based wrapper (opens/flushes/closes) for low-contention callers.
     """
     with h5py.File(path_file, "a") as f:
-        return append_run_started_f(f, run_id, params, design, flush=True)
+        return append_run_started_f(f, run_id, params, design, flush=True,
+                                    sobol_index=sobol_index)
 
 
 def write_run_outputs_and_mark_done(

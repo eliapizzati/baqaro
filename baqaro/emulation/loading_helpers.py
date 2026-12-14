@@ -266,24 +266,28 @@ def load_training_data(filepath, physical_floor=-9.5, pca_floor=-12.0,
 
 
 def load_emulators(path_out, name_file, flags):
-    """Loads requested emulators from .xz pickle files."""
+    """Loads requested emulators from .xz pickle files.
+
+    ``name_file`` is the emulators' :class:`~baqaro.utils.run_identity.RunIdentity`
+    (bounded names, resolved against existing files; 2026-11-19) or its ``name_file`` string (the
+    historical full names only)."""
     emulators = {}
-    mapping = {
-        "qlf": f"emulator_qlf_{name_file}.xz",
-        "bhmf": f"emulator_bhmf_{name_file}.xz",
-        "cerdf": f"emulator_cerdf_{name_file}.xz",
-        "qhmf": f"emulator_qhmf_{name_file}.xz"
-    }
+
+    def _emu_path(key, ext):
+        if hasattr(name_file, "emulator_file"):
+            return name_file.emulator_file(path_out, key, ext=ext)
+        return os.path.join(path_out, "emulators", f"emulator_{key}_{name_file}{ext}")
 
     for key, enabled in flags.items():
         if enabled:
-            path = os.path.join(path_out, "emulators", mapping[key])
+            if key not in ("qlf", "bhmf", "cerdf", "qhmf"):
+                raise KeyError(key)
+            path = _emu_path(key, ".xz")
             # Portable (HDF5) fallbacks: the same emulator as plain arrays,
             # loadable with numpy + h5py alone (see emulation/portable_emulator.py).
             # Preferred outright with BAQARO_EMULATOR_FORMAT=portable.
             portable_candidates = [
-                os.path.join(path_out, "emulators",
-                             mapping[key].replace(".xz", ".hdf5")),
+                _emu_path(key, ".hdf5"),
                 os.path.join(path_out, "emulators", f"emulator_{key}.hdf5"),
             ]
             prefer_portable = os.environ.get("BAQARO_EMULATOR_FORMAT", "") == "portable"

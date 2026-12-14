@@ -176,9 +176,15 @@ baqaro/.DS_Store
 .DS_Store
 input_data/dr16q_prop_May01_2024.fits
 plots/
+/plots
 
 # Batch-job stdout/stderr
 logs/
+*.out
 
 .claude/
 _catalogue_summary.npz
+
+# Caches and extracts next to the tmp/ scripts: the scripts are tracked, their data is not
+tmp/**/*.npz
+tmp/**/*.hdf5

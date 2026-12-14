@@ -153,3 +153,18 @@ KH13_MBULGE = dict(alpha=8.69, beta=1.16, mstar0=1e11,
 RV15_MMSTAR = dict(alpha=7.45, beta=1.05, mstar0=1e11,
                    scatter_dex=0.55,
                    reference="Reines & Volonteri 2015, ApJ 813, 82 (Eq. 5)")
+
+# Greene, Strader & Ho 2020, ARA&A 58, 257 -- Supplemental Table "Scaling
+# Relation Fits": log10(M_BH) = alpha + beta log10(M_*/3e10 Msun), fitted to
+# dynamical BH masses (Kormendy & Ho 2013 plus later and low-mass systems,
+# upper limits included), with TOTAL galaxy stellar masses from the Bell+03
+# colour-M/L relations. "All, limits" is the all-galaxy fit; "Early" the
+# elliptical + S0 fit. The intrinsic scatter is large (0.81 / 0.65 dex).
+GSH20_MMSTAR_ALL = dict(alpha=7.43, beta=1.61, mstar0=3e10,
+                        scatter_dex=0.81,
+                        reference="Greene, Strader & Ho 2020, ARA&A 58, 257 "
+                                  "(Supp. Table, M_BH-M_*, All, limits)")
+GSH20_MMSTAR_EARLY = dict(alpha=7.89, beta=1.33, mstar0=3e10,
+                          scatter_dex=0.65,
+                          reference="Greene, Strader & Ho 2020, ARA&A 58, 257 "
+                                    "(Supp. Table, M_BH-M_*, Early)")

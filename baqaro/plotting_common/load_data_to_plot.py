@@ -39,6 +39,7 @@ Unit conventions
   ``mass_units`` to return solar masses, matching the BH mass convention.
 """
 
+import json
 import os
 
 import numpy as np
@@ -130,41 +131,28 @@ show_lightcurves = True
 # DERIVED FILE PATHS
 # ==============================================================================
 # --- Evolution HDF5 (BH masses, luminosities, parameters) ---
-# NB: no `_6d` ("6 free parameters") token: it was constant in every name,
-# never varied, and neither the forward-run nor the emulator/chain names carry it.
-name_file = "{}_erdf_{}_maxsnap_{}".format(
-    simulation_name,
-    erdf_model,
-    max_snap,
+# The run identity, resolved from the env as documented above (notes / bestfit /
+# subset already resolved locally; cap / f_eff / ADAF read from the env with the
+# fiducial defaults). The filename grammar is utils.run_identity.RunIdentity --
+# the SAME object the producers build, so a reader can no longer disagree with a
+# writer about the token order.
+from baqaro.utils.run_identity import RunIdentity
+run_identity = RunIdentity.from_env(
+    bestfit_default=_FID_BF,
+    notes_file=notes_file or "",      # "" = already resolved to "no token"
+    subset_tag=subset_tag or "",
 )
-if fold_subhalo_mass:
-    name_file += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file += "_{}".format(merger_delay_mode)
-if notes_file is not None:
-    name_file += "_{}".format(notes_file)
-# Match main_evolution.py's name_file order: _bestfit_<name> AFTER notes_file
-# and BEFORE _sub_<tag>.
-if bestfit_name:
-    name_file += "_bestfit_{}".format(bestfit_name)
-if subset_tag:
-    name_file += "_sub_{}".format(subset_tag)
+name_file = run_identity.name_file
 
-# Read-side mirror of main_evolution's `_g<value>` + `_feffcorr` tokens, in the
-# write order (`..._g4.6_feffcorr.hdf5`):
-#   BAQARO_GROWTH_SUM_MAX != 50.0        -> `_g<value>`  (growth-cap mode)
-#   BAQARO_MADAU_FEFF_CORRECTION truthy  -> `_feffcorr`  (the madau f_eff correction)
-# Shared with main_evolution / main_training / main_emulation via the SINGLE
-# sim_config helper — this block used to re-derive the token logic inline, which
-# is exactly how the two can drift apart.
-name_file += growth_feff_suffix()
-
-name_fig = name_file  # Default figure-name tag, can be overridden by scripts
+# `name_fig` (the default figure-name tag) is set below, after jump_cut_token().
 
 path_out = get_output_path(source=source_dir)
 path_plots = get_plots_path(source=source_dir)
 
-path_file = os.path.join(path_out, "evolution", f"bh_evolution_{name_file}.hdf5")
+# The product paths come from the identity (bounded names, utils/run_identity.py, 2026-11-19):
+# exactly `bh_evolution_{name_file}.hdf5` when that fits, and a file written before the
+# bounded-name rule under its full name is resolved.
+path_file = run_identity.forward_run_file(path_out)
 
 # Full-history runs are SELECTION-based, never subsampled: `main_evolution_full_history`
 # picks its targets by a criterion (`massthr11.5`, `firstborn100`, ...) carried in
@@ -173,22 +161,17 @@ path_file = os.path.join(path_out, "evolution", f"bh_evolution_{name_file}.hdf5"
 # path that can never exist, so every full-history consumer failed with a bare
 # FileNotFoundError as soon as the subset tag became the zero-env default.
 # Rebuild without it; the selection comes from BAQARO_NOTES_FILE.
-_name_file_full_history = name_file.replace("_sub_{}".format(subset_tag), "") if subset_tag else name_file
-path_file_full_history = os.path.join(
-    path_out, "evolution", f"bh_evolution_full_history_{_name_file_full_history}.hdf5")
+run_identity_full_history = run_identity.replace(subset_tag=None)
+_name_file_full_history = run_identity_full_history.name_file
+path_file_full_history = run_identity_full_history.full_history_file(path_out)
 
 # --- Halo history .npy (halo masses, separate from evolution HDF5) ---
 # These must match the parameters used in halo_mass_histories_saver.py.
 nbound_threshold = 40
 halo_filtering_mode = "global"
 # tdyn_fraction_default comes from sim_config (0.20 at 5040, 0.25 at 10080).
-name_file_halos = "{}_maxsnap{}_nboundthresh{}_halofilter_{}_tdynfraction_{}".format(
-    simulation_name, max_snap, nbound_threshold, halo_filtering_mode, tdyn_fraction_default
-)
-if fold_subhalo_mass:
-    name_file_halos += "_foldmass"
-if merger_delay_mode != "instant_old":
-    name_file_halos += "_{}".format(merger_delay_mode)
+from baqaro.utils.sim_config import halo_histories_name
+name_file_halos = halo_histories_name(max_snap, nbound_threshold, halo_filtering_mode, tdyn_fraction_default)
 path_file_halo_masses = os.path.join(path_out, "halo_histories", f"halo_masses_{name_file_halos}.npy")
 
 # Pre-extracted subset slice of halo masses (written by main_evolution.py via
@@ -207,11 +190,165 @@ else:
     path_subset_halo_masses = None
 
 
+def _subset_cache_for_run(file_handle):
+    """The subset slice cache of the run in ``file_handle``.
+
+    A merger-tree variant run made with ``BAQARO_SUBSET_FROM_MODE`` (main_evolution)
+    evolves the subsample of THAT mode and reads its caches, so the cache name
+    carries that mode's token, not the run's; the run's own provenance records
+    which."""
+    if path_subset_halo_masses is None:
+        return None
+    try:
+        env = json.loads(file_handle["provenance"].attrs["swift_env_json"])
+        shared = (env.get("BAQARO_SUBSET_FROM_MODE") or "").strip()
+    except (KeyError, ValueError, TypeError):
+        shared = ""
+    old = f"_{merger_delay_mode}_{subset_tag}__halo_masses.npy"
+    if not shared or shared == merger_delay_mode or not path_subset_halo_masses.endswith(old):
+        return path_subset_halo_masses
+    return path_subset_halo_masses[:-len(old)] + f"_{shared}_{subset_tag}__halo_masses.npy"
+
+
 
 
 # ------------------------------------------------------------------------------
 # HELPER: Lazy Data Loader
 # ------------------------------------------------------------------------------
+# ==============================================================================
+# JUMP CUT — drop the BHs on failed halo tracks, from the jump snapshot onward
+# ==============================================================================
+# A few hundred to a few thousand HBT tracks (5e-7 of all at X = 10) have a
+# LastMaxMass that grows by a factor >= X between two consecutive snapshots: a
+# merger remnant assigned to the lighter track, or a track that lost and regained
+# its identity. The model reads that as an enormous gas supply and the BH runs
+# away (the 1e12-1e16 objects at z = 0). The cut sets M_BH and L_bol to zero for
+# such a track from the snapshot of its jump on — BEFORE the jump the track is an
+# ordinary halo with an ordinary BH and is kept.
+#   BAQARO_JUMP_CUT=10        apply the cut at X = 10 (unset / 0 = no cut, bit-identical)
+#   BAQARO_JUMP_CUT_FILE=...  the list file; default jump_cut_X{X}_{name_file_halos}.npz
+#                             next to the halo arrays (scripts/build_jump_cut_list.py)
+# Every consumer that reads BH masses / luminosities through DataLoader gets it;
+# direct readers call apply_jump_cut() / jump_cut_mask() themselves.
+
+
+def _parse_jump_cut():
+    v = os.environ.get("BAQARO_JUMP_CUT", "").strip().lower()
+    if v in ("", "0", "0.0", "off", "none", "false", "no"):
+        return None
+    x = float(v)
+    if x <= 1.0:
+        raise ValueError(f"BAQARO_JUMP_CUT must be a ratio > 1 (got {v!r})")
+    return x
+
+
+jump_cut_threshold = _parse_jump_cut()
+
+
+def jump_cut_token():
+    """Filename token for products made with the cut on (``""`` when off)."""
+    return f"_jumpcut{jump_cut_threshold:g}" if jump_cut_threshold else ""
+
+
+def figure_name(prefix: str = "", suffix: str = "") -> str:
+    """A figure basename named after this run: ``prefix + name_file + jump-cut token + suffix``,
+    bounded like every product name (``RunIdentity.derived_name``: unchanged whenever it fits in
+    240 bytes, else the compact stem with the hash of the full name). Working figures made with
+    the jump cut carry its token."""
+    return run_identity.derived_name(prefix, jump_cut_token() + suffix)
+
+
+#: Bytes a script may put in front of ``name_fig`` (the z = 6.5 duty-cycle script
+#: uses ``duty_cycle_qso_z6p5_``, 20 bytes). New scripts call ``figure_name(prefix)`` instead.
+FIG_PREFIX_ROOM = 20
+
+# Default figure-name tag: name_file + the jump-cut token, bounded so that
+# `{prefix of <= FIG_PREFIX_ROOM bytes}{name_fig}` stays within the name budget (identical to the
+# unbounded tag whenever that composite fits, 2026-11-19).
+name_fig = figure_name("_" * FIG_PREFIX_ROOM)[FIG_PREFIX_ROOM:]
+
+path_file_jump_cut = (
+    os.environ.get("BAQARO_JUMP_CUT_FILE")
+    or (os.path.join(path_out, "halo_histories",
+                     f"jump_cut_X{jump_cut_threshold:g}_{name_file_halos}.npz")
+        if jump_cut_threshold else None)
+)
+_jump_cut_list = None
+
+
+def load_jump_cut():
+    """The flagged-track list ``{track_id (sorted), snap_of_max, z_of_max}``, or None when the cut is off.
+
+    Raises when the cut is requested but the list is missing: silently plotting
+    the uncut run under a ``_jumpcut`` label would be the worst outcome.
+    """
+    global _jump_cut_list
+    if jump_cut_threshold is None:
+        return None
+    if _jump_cut_list is None:
+        if not os.path.exists(path_file_jump_cut):
+            raise FileNotFoundError(
+                f"BAQARO_JUMP_CUT={jump_cut_threshold:g} but the flagged-track list is missing: "
+                f"{path_file_jump_cut} (build it with scripts/build_jump_cut_list.py "
+                f"--threshold {jump_cut_threshold:g}, or point BAQARO_JUMP_CUT_FILE at it)")
+        d = np.load(path_file_jump_cut)
+        order = np.argsort(d["track_id"])
+        _jump_cut_list = {
+            "track_id": np.asarray(d["track_id"])[order].astype(np.int64),
+            "snap_of_max": np.asarray(d["snap_of_max"])[order].astype(np.int64),
+            "z_of_max": np.asarray(d["z_of_max"])[order].astype(np.float64),
+        }
+        thr = float(d["threshold"]) if "threshold" in d.files else None
+        if thr is not None and abs(thr - jump_cut_threshold) > 1e-9:
+            raise ValueError(f"{path_file_jump_cut} was built for X = {thr:g}, not {jump_cut_threshold:g}")
+        print(f"  [plotting] jump cut X = {jump_cut_threshold:g}: {order.size:,d} flagged tracks "
+              f"({os.path.basename(path_file_jump_cut)}); BHs removed from the jump snapshot onward")
+    return _jump_cut_list
+
+
+def jump_cut_mask(track_ids, snapshot_numbers=None, redshifts=None):
+    """True where a (track, epoch) pair is removed by the cut; all False when the cut is off.
+
+    The epoch is a snapshot NUMBER (``snapshot_numbers``) or a redshift
+    (``redshifts``, for merger-catalogue events); scalars broadcast. A pair is cut
+    when the track is flagged and the epoch is at or after the track's jump.
+    """
+    track_ids = np.asarray(track_ids, dtype=np.int64)
+    cut = np.zeros(track_ids.shape, dtype=bool)
+    lst = load_jump_cut()
+    if lst is None or track_ids.size == 0:
+        return cut
+    ids = lst["track_id"]
+    pos = np.searchsorted(ids, track_ids)
+    pos_c = np.minimum(pos, ids.size - 1)
+    found = ids[pos_c] == track_ids
+    if not found.any():
+        return cut
+    if snapshot_numbers is not None:
+        after = np.broadcast_to(np.asarray(snapshot_numbers, dtype=np.int64), track_ids.shape) >= lst["snap_of_max"][pos_c]
+    elif redshifts is not None:
+        after = np.broadcast_to(np.asarray(redshifts, dtype=np.float64), track_ids.shape) <= lst["z_of_max"][pos_c]
+    else:
+        raise ValueError("jump_cut_mask needs snapshot_numbers or redshifts")
+    cut[:] = found & after
+    return cut
+
+
+def apply_jump_cut(arrays, track_ids, snapshot_number):
+    """Zero the cut entries of one or more per-halo arrays in place; returns them.
+
+    ``track_ids`` are the global ids of the array entries (``subset/subset_indices``
+    of a subsampled run, ``arange(n)`` for a full-sim one).
+    """
+    if jump_cut_threshold is None:
+        return arrays
+    cut = jump_cut_mask(track_ids, snapshot_numbers=snapshot_number)
+    if cut.any():
+        for a in (arrays if isinstance(arrays, (list, tuple)) else (arrays,)):
+            a[cut] = 0
+    return arrays
+
+
 class DataLoader:
     """Lazy, per-snapshot loader for large 2-D arrays.
 
@@ -247,6 +384,10 @@ class DataLoader:
         # (shape (n_snaps, n_subset), already subset-ordered) rather than the
         # full-N array — get_Halo_mass then skips the subset_indices re-index.
         self._halo_masses_is_subset = False
+        # True when that subset slice keeps EVERY snapshot (main_evolution's
+        # eager cache) while this file stores only some: its rows are then
+        # snapshot numbers, not positions in this file's per-snapshot arrays.
+        self._halo_masses_by_snapshot = False
         # Map a row position in this file's per-snapshot arrays -> the SNAPSHOT
         # NUMBER (== row in the full-N halo_masses .npy). For standard / subsample
         # runs the file stores every snapshot so ``snapshots == arange`` and this
@@ -271,6 +412,37 @@ class DataLoader:
             self.weights = None
             self.subset_tag = ""
 
+        # Jump cut (BAQARO_JUMP_CUT): positions of the flagged tracks in THIS
+        # file's per-halo arrays and the snapshot each is cut from. Empty when off.
+        self._cut_pos = np.zeros(0, dtype=np.int64)
+        self._cut_snap = np.zeros(0, dtype=np.int64)
+        lst = load_jump_cut()
+        if lst is not None:
+            if self._subset_indices is not None:
+                gid = self._subset_indices
+                order = np.argsort(gid)
+                pos = np.searchsorted(gid, lst["track_id"], sorter=order)
+                pos = np.minimum(pos, gid.size - 1)
+                found = gid[order[pos]] == lst["track_id"]
+                self._cut_pos = order[pos[found]].astype(np.int64)
+                self._cut_snap = lst["snap_of_max"][found]
+            else:
+                n = file_handle["black_hole_masses_all"].shape[1]
+                found = lst["track_id"] < n
+                self._cut_pos = lst["track_id"][found]
+                self._cut_snap = lst["snap_of_max"][found]
+            print(f"  [plotting] jump cut: {self._cut_pos.size:,d} flagged tracks are in this run")
+
+    def _apply_jump_cut(self, arr, snap_idx):
+        """Zero the flagged entries whose jump is at or before this row's snapshot."""
+        if self._cut_pos.size == 0:
+            return arr
+        snap_number = int(self._snapshots[snap_idx]) if self._snapshots is not None else int(snap_idx)
+        sel = self._cut_pos[self._cut_snap <= snap_number]
+        if sel.size:
+            arr[sel] = 0
+        return arr
+
     # ------------------------------------------------------------------
     # Data from the evolution HDF5
     # ------------------------------------------------------------------
@@ -281,18 +453,22 @@ class DataLoader:
         Shape is ``(n_halos,)`` for full-sim runs or ``(n_subset,)`` for
         subsampled runs. Element *i* aligns with :attr:`weights` index *i*
         in subsample mode and with the global track ID *i* otherwise.
+        Under the jump cut (``BAQARO_JUMP_CUT``) the flagged tracks read 0
+        from their jump snapshot on.
         """
         if snap_idx not in self._cache_bh_mass:
-            self._cache_bh_mass[snap_idx] = self._file_handle["black_hole_masses_all"][snap_idx, :]
+            self._cache_bh_mass[snap_idx] = self._apply_jump_cut(
+                self._file_handle["black_hole_masses_all"][snap_idx, :], snap_idx)
         return self._cache_bh_mass[snap_idx]
 
     def get_Lbol(self, snap_idx):
         """Return bolometric luminosities [L_sun] for snapshot *snap_idx*.
 
-        Same indexing convention as :meth:`get_BH_mass`.
+        Same indexing convention as :meth:`get_BH_mass` (jump cut included).
         """
         if snap_idx not in self._cache_lbol:
-            self._cache_lbol[snap_idx] = self._file_handle["Lbols_all"][snap_idx, :]
+            self._cache_lbol[snap_idx] = self._apply_jump_cut(
+                self._file_handle["Lbols_all"][snap_idx, :], snap_idx)
         return self._cache_lbol[snap_idx]
 
     # ------------------------------------------------------------------
@@ -337,7 +513,17 @@ class DataLoader:
                                 if self._snapshots is not None
                                 else _cand.shape[0])
             _expected = (_n_rows_expected, len(self._subset_indices))
-            if tuple(_cand.shape) != _expected:
+            # main_evolution's eager cache keeps every snapshot even when the run
+            # stores only some (BAQARO_SNAPSHOTS_TO_SAVE): rows are snapshot
+            # numbers, columns np.flatnonzero(subset_mask), which is this file's
+            # subset_indices order whenever those are sorted (2026-10-14; the
+            # generation-2 halo arrays exist on IGM only as this cache).
+            _by_snapshot = (tuple(_cand.shape) != _expected
+                            and self._snapshots is not None
+                            and _cand.shape[1] == len(self._subset_indices)
+                            and _cand.shape[0] > int(np.max(self._snapshots))
+                            and bool(np.all(np.diff(self._subset_indices) > 0)))
+            if tuple(_cand.shape) != _expected and not _by_snapshot:
                 print(f"  [plotting] ⚠ IGNORING subset slice cache "
                       f"{os.path.basename(subset_cache_path)}: shape "
                       f"{tuple(_cand.shape)} != expected {_expected} "
@@ -349,9 +535,11 @@ class DataLoader:
             else:
                 self._halo_masses_mmap = _cand
                 self._halo_masses_is_subset = True
+                self._halo_masses_by_snapshot = _by_snapshot
                 print(f"  [plotting] halo masses from subset slice cache "
                       f"{os.path.basename(subset_cache_path)} "
-                      f"(shape {self._halo_masses_mmap.shape})")
+                      f"(shape {self._halo_masses_mmap.shape}"
+                      f"{', rows = snapshot numbers' if _by_snapshot else ''})")
                 return
         if os.path.exists(path):
             self._halo_masses_mmap = np.load(path, mmap_mode='r')
@@ -382,8 +570,11 @@ class DataLoader:
                 )
             if self._halo_masses_is_subset:
                 # The subset slice cache has one row per saved snapshot, in the
-                # same order as the file's per-snapshot arrays — index by position.
-                row = np.asarray(self._halo_masses_mmap[snap_idx])
+                # same order as the file's per-snapshot arrays — index by position;
+                # or one row per snapshot of the full grid — index by snapshot number.
+                row_i = (int(self._snapshots[snap_idx]) if self._halo_masses_by_snapshot
+                         else snap_idx)
+                row = np.asarray(self._halo_masses_mmap[row_i])
             else:
                 # The full-N .npy is indexed by SNAPSHOT NUMBER. Translate the
                 # row position -> snapshot via the file's ``snapshots`` array
@@ -518,7 +709,7 @@ def load_simulation_metadata(file_handle):
     #    halo masses from the external .npy file)
     data['loader'] = DataLoader(file_handle)
     data['loader'].load_halo_masses(
-        path_file_halo_masses, subset_cache_path=path_subset_halo_masses
+        path_file_halo_masses, subset_cache_path=_subset_cache_for_run(file_handle)
     )
 
     # 4. ERDF object (can evaluate mu/sigma for any halo accretion rate)
@@ -801,10 +992,8 @@ def full_simulation_redshifts(sim=None):
     sim = sim or simulation_name
     if sim not in _FULL_Z_GRID_CACHE:
         try:
-            from baqaro.utils.my_dir import get_input_path_HBT_data
-            p = os.path.join(get_input_path_HBT_data(source=source_dir), sim,
-                             "output_list.txt")
-            _FULL_Z_GRID_CACHE[sim] = np.loadtxt(p)
+            from baqaro.core_functions.hbt_catalogue import simulation_redshifts
+            _FULL_Z_GRID_CACHE[sim] = simulation_redshifts(sim=sim, source=source_dir)
         except Exception:
             _FULL_Z_GRID_CACHE[sim] = None
     return _FULL_Z_GRID_CACHE[sim]

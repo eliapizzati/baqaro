@@ -103,6 +103,78 @@ def get_bestfit(name: str) -> dict:
     return BESTFIT_REGISTRY[name]
 
 
+# ------------------------------------------------------------------------------
+# Model identity of a fit (2026-10-25). A registry entry may carry
+#     "model": {"adaf_eta_crit": 0.03, "adaf_mass_budget": "wind",
+#               "merger_delay_mode": "instant_new_v2", "likelihood": "<free text>"}
+# i.e. the physics the parameters were fitted under. The forward-run drivers call
+# `check_model_matches_env` so that e.g. an ADAF key run without
+# BAQARO_ADAF_ETA_CRIT (which would silently produce non-ADAF physics under
+# ADAF-fitted parameters), the wind fiducial run with the consistent budget, or a
+# generation-1 tree product under a generation-2 fit is a hard error; another merger-timing
+# family on the same generation (a physics variant with its own token) is not. BAQARO_ALLOW_MODEL_MISMATCH=1 downgrades it to a warning for
+# deliberate A/B experiments. Entries without "model" are not checked.
+# ------------------------------------------------------------------------------
+MODEL_FIELDS = ("adaf_eta_crit", "adaf_mass_budget", "merger_delay_mode", "halo_mass_def")
+MODEL_ENV = {"adaf_eta_crit": "BAQARO_ADAF_ETA_CRIT", "adaf_mass_budget": "BAQARO_ADAF_MASS_BUDGET",
+             "merger_delay_mode": "BAQARO_MERGER_DELAY_MODE", "halo_mass_def": "BAQARO_HALO_MASS_DEF"}
+
+
+def model_mismatches(entry, *, adaf_eta_crit, adaf_mass_budget, merger_delay_mode,
+                     halo_mass_def="lastmax"):
+    """List of (field, fitted, active) where the active run disagrees with the fit's model.
+
+    ``halo_mass_def`` (2026-11-06): every entry without the field was fitted on the
+    ``LastMaxMass`` arrays, so a missing field means ``"lastmax"`` and a run on another
+    definition is a mismatch (the fixed-parameter A/B of the nested-sum experiment is
+    launched with ``BAQARO_ALLOW_MODEL_MISMATCH=1``).
+    """
+    model = (entry or {}).get("model") or {}
+    out = []
+    fit_mdef = str(model.get("halo_mass_def", "lastmax"))
+    if fit_mdef != str(halo_mass_def):
+        out.append(("halo_mass_def", fit_mdef, halo_mass_def))
+    if "adaf_eta_crit" in model and abs(float(model["adaf_eta_crit"]) - float(adaf_eta_crit)) > 1e-12:
+        out.append(("adaf_eta_crit", model["adaf_eta_crit"], adaf_eta_crit))
+    if ("adaf_mass_budget" in model and float(adaf_eta_crit) > 0.0
+            and str(model["adaf_mass_budget"]) != str(adaf_mass_budget)):
+        out.append(("adaf_mass_budget", model["adaf_mass_budget"], adaf_mass_budget))
+    if "merger_delay_mode" in model:
+        # Only the halo-product GENERATION (`_v<N>` tag) is model identity: another merger-timing
+        # family on the same generation's trees is a physics VARIANT (its own filename
+        # token), not a mismatch.
+        from baqaro.utils.sim_config import split_merger_delay_mode
+        gen_fit = split_merger_delay_mode(str(model["merger_delay_mode"]))[1]
+        gen_act = split_merger_delay_mode(str(merger_delay_mode))[1]
+        if gen_fit != gen_act:
+            out.append(("merger_delay_mode", model["merger_delay_mode"], merger_delay_mode))
+    return out
+
+
+def check_model_matches_env(name, entry, *, adaf_eta_crit, adaf_mass_budget, merger_delay_mode,
+                            halo_mass_def="lastmax", producer="forward run"):
+    """Raise RuntimeError if the active env disagrees with the entry's fitted model.
+
+    ``BAQARO_ALLOW_MODEL_MISMATCH=1`` prints the mismatch and continues (deliberate
+    experiments, e.g. the consistent-budget twin of the wind fiducial). Returns the
+    mismatch list.
+    """
+    import os
+    mism = model_mismatches(entry, adaf_eta_crit=adaf_eta_crit, adaf_mass_budget=adaf_mass_budget,
+                            merger_delay_mode=merger_delay_mode, halo_mass_def=halo_mass_def)
+    if not mism:
+        return mism
+    lines = [f"  {f}: fitted under {fit!r}, this {producer} has {act!r} ({MODEL_ENV[f]})"
+             for f, fit, act in mism]
+    msg = (f"BAQARO_BESTFIT_NAME={name!r} was fitted under a different model than this "
+           f"{producer} would evolve:\n" + "\n".join(lines)
+           + "\n  Set the env to the fitted model, or BAQARO_ALLOW_MODEL_MISMATCH=1 for a deliberate A/B.")
+    if os.environ.get("BAQARO_ALLOW_MODEL_MISMATCH", "").strip() == "1":
+        print("[model mismatch ALLOWED] " + msg, flush=True)
+        return mism
+    raise RuntimeError(msg)
+
+
 def list_bestfits() -> None:
     """Pretty-print every registered best-fit. Handy CLI:
     ``python -c "from baqaro.core_functions.bestfit_registry import list_bestfits; list_bestfits()"``
@@ -244,7 +316,7 @@ BESTFIT_REGISTRY["qcc_cleanK22_g6.21_v1"] = {
 
 
 BESTFIT_REGISTRY["qcc_ck22final_v1"] = {
-    "label": "joint QLF+cERDF+clustering fit; the adopted fiducial (what plotting_paper/fiducial_data.py resolves to by default)",
+    "label": "joint QLF+cERDF+clustering fit; the fiducial from 2026-07-27 to 2026-10-26, superseded by qcclfz7_adaf003_K22_v1",
     "sim": "L2800N10080", "max_snap": 144,
     "notes": None,
     "log_eta_mean_0": -1.235476, "log_eta_mean_evol": 0.832736, "std_0": 0.507524,
@@ -252,3 +324,47 @@ BESTFIT_REGISTRY["qcc_ck22final_v1"] = {
 }
 
 
+# The adopted fiducial (2026-10-25) and its three likelihood-combo companions.
+BESTFIT_REGISTRY["qcclfz7_adaf003_K22_v1"] = {
+    "label": "ADOPTED FIDUCIAL (2026-10-25, WIND budget): qcc DE optimum, ADAF 0.03, 4 likelihood corrections, z=7 QLF at +0.9 dex",
+    "model": {"adaf_eta_crit": 0.03, "adaf_mass_budget": "wind",
+              "merger_delay_mode": "instant_new_v2", "likelihood": "4 corrections + z=7 at +0.9 dex (BAQARO_QLF_INCLUDE_Z7=1)"},
+    "sim": "L2800N10080", "max_snap": 144,
+    "notes": None,
+    "log_eta_mean_0": -1.230071, "log_eta_mean_evol": 0.839931, "std_0": 0.496464,
+    "logtcoherence": 5.824241, "logfseed": -6.376841, "sigmaseed": 0.496323,
+}
+BESTFIT_REGISTRY["qlflfz7_adaf003_K22_v1"] = {
+    "label": "qlf only DE optimum of the adopted lfz7 wind fiducial (DE -2lnL 38.8949; the DE stage of the adaf003lfz7_100k chain, 2026-10-25): ADAF 0.03 wind, 4 likelihood corrections, z=7 QLF at +0.9 dex; companion column of qcclfz7_adaf003_K22_v1",
+    "model": {"adaf_eta_crit": 0.03, "adaf_mass_budget": "wind",
+              "merger_delay_mode": "instant_new_v2", "likelihood": "4 corrections + z=7 at +0.9 dex (qlf only)"},
+    "sim": "L2800N10080", "max_snap": 144,
+    "notes": None,
+    "log_eta_mean_0": -1.076893, "log_eta_mean_evol": 0.825164, "std_0": 0.272934,
+    "logtcoherence": 3.797767, "logfseed": -6.617112, "sigmaseed": 0.834696,
+}
+BESTFIT_REGISTRY["qlfcerdflfz7_adaf003_K22_v1"] = {
+    "label": "qlf + cerdf DE optimum of the adopted lfz7 wind fiducial (DE -2lnL 100.7474; the DE stage of the adaf003lfz7_100k chain, 2026-10-25): ADAF 0.03 wind, 4 likelihood corrections, z=7 QLF at +0.9 dex; companion column of qcclfz7_adaf003_K22_v1",
+    "model": {"adaf_eta_crit": 0.03, "adaf_mass_budget": "wind",
+              "merger_delay_mode": "instant_new_v2", "likelihood": "4 corrections + z=7 at +0.9 dex (qlf + cerdf)"},
+    "sim": "L2800N10080", "max_snap": 144,
+    "notes": None,
+    "log_eta_mean_0": -1.279929, "log_eta_mean_evol": 0.837359, "std_0": 0.475975,
+    "logtcoherence": 5.240739, "logfseed": -6.332853, "sigmaseed": 0.775382,
+}
+BESTFIT_REGISTRY["qlfcorrlfz7_adaf003_K22_v1"] = {
+    "label": "qlf + corr DE optimum of the adopted lfz7 wind fiducial (DE -2lnL 58.7291; the DE stage of the adaf003lfz7_100k chain, 2026-10-25): ADAF 0.03 wind, 4 likelihood corrections, z=7 QLF at +0.9 dex; companion column of qcclfz7_adaf003_K22_v1",
+    "model": {"adaf_eta_crit": 0.03, "adaf_mass_budget": "wind",
+              "merger_delay_mode": "instant_new_v2", "likelihood": "4 corrections + z=7 at +0.9 dex (qlf + corr)"},
+    "sim": "L2800N10080", "max_snap": 144,
+    "notes": None,
+    "log_eta_mean_0": -1.234278, "log_eta_mean_evol": 0.842363, "std_0": 0.505595,
+    "logtcoherence": 5.759058, "logfseed": -6.437582, "sigmaseed": 0.489685,
+}
+# Plain name for the published fiducial: BAQARO_BESTFIT_NAME=fiducial runs the same
+# parameters and model as qcclfz7_adaf003_K22_v1 (dict-spread, so the two cannot
+# drift); its output files carry the tag _bestfit_fiducial.
+BESTFIT_REGISTRY["fiducial"] = {
+    **BESTFIT_REGISTRY["qcclfz7_adaf003_K22_v1"],
+    "label": "the published fiducial model (same entry as qcclfz7_adaf003_K22_v1)",
+}
