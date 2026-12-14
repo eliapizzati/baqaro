@@ -325,13 +325,9 @@ its whole body, and can block on a matplotlib window. Never name a file
   redshifts (all quasars with L_bol > 10⁴⁴ erg/s and all black holes above
   10⁷ M☉), and three sets of individual growth histories. The full
   fiducial run (782 GB) and the halo histories (3.5 TB) are too large to host:
-  they are available on request, and can be regenerated from the public
+  they are available on request, and can in principle be regenerated from the public
   FLAMINGO-10k catalogues (see above).
-  They include a 20-line `numpy` reader for the emulators, so using those needs
-  nothing from this repository — and `main_mcmc` itself runs from the same
-  portable files (`emulation/portable_emulator.py`): copy them to
-  `$BAQARO_OUTPUT_DIR/emulators/` and set `BAQARO_EMULATOR_FORMAT=portable`, so
-  re-fitting needs no pickled emulators either.
+  
 
 ## Citation
 
