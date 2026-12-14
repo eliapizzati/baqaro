@@ -13,12 +13,12 @@ name = "z02.00"                               # part of the file name: redshift 
 volume = 2800.0 ** 3                          # volume of the simulation [Mpc^3]
 
 with h5py.File(f"{data}/catalogue_{name}.hdf5", "r") as f:
-    L = f["L_bol_Lsun"][:].astype(float) * 3.828e33                  # erg/s
+    L = f["L_bol_Lsun"][:].astype(float) * 3.826e33                  # erg/s
     quasar = L > 1e44                         # the catalogue is complete above this
     logL = np.log10(L[quasar])
     logM_bh = np.log10(f["M_BH"][:][quasar])
     logM_halo = np.log10(f["M_halo"][:][quasar])
-print(quasar.sum(), "quasars at z =", name[1:])
+print(quasar.sum(), "quasars at z =", float(name[1:]))
 
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.5))
 

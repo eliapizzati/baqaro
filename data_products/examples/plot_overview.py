@@ -11,7 +11,7 @@ data = sys.argv[1] if len(sys.argv) > 1 else "."
 sys.path.insert(0, data)
 from predict import load, predict
 
-L_SUN = 3.828e33                              # erg/s
+L_SUN = 3.826e33                              # erg/s
 volume = 2800.0 ** 3                          # volume of the simulation [Mpc^3]
 catalogues = {0.5: "z00.50", 2.0: "z02.00", 3.94: "z03.94", 6.14: "z06.14"}
 colors = dict(zip(catalogues, plt.cm.viridis(np.linspace(0, 0.9, 4))))
@@ -33,7 +33,7 @@ def panel(cell, title, source):
 
 # 1-3. the model predictions at 41 redshifts
 stats = h5py.File(f"{data}/summary_statistics.hdf5", "r")
-bands = h5py.File(f"{data}/posterior_bands.hdf5", "r")
+bands = h5py.File(f"{data}/posterior_percentiles.hdf5", "r")
 z_model = stats["redshifts_saved"][:]
 ax1 = panel(grid[0, 0], "Quasar luminosity function", "summary_statistics")
 ax2 = panel(grid[0, 1], "Black hole mass function", "summary_statistics")
@@ -56,7 +56,7 @@ for z, color in colors.items():
     cerdf = 10.0 ** stats["log_cerdfs"][i, k]
     ax3.plot(log_lambda, cerdf / (cerdf.sum() * (log_lambda[1] - log_lambda[0])), color=color)
 ax1.plot([], [], "o", color="0.4", ms=4, label="catalogue")
-ax1.fill_between([], [], [], color="0.4", alpha=0.3, label=r"1$\sigma$ (posterior_bands)")
+ax1.fill_between([], [], [], color="0.4", alpha=0.3, label=r"1$\sigma$ (posterior_percentiles)")
 ax1.set(xlabel=r"$\log_{10} L_{\rm bol}$ [erg s$^{-1}$]", ylabel=phi_label, ylim=(-9.5, -3))
 ax1.legend()
 ax2.set(xlabel=r"$\log_{10} M_{\rm BH}$ [M$_\odot$]", ylabel=phi_label, ylim=(-9.5, -1.5))
@@ -64,9 +64,9 @@ ax3.set(xlabel=r"$\log_{10} \lambda_{\rm Edd}$", ylabel="probability density", x
 ax3.text(0.04, 0.93, r"$L_{\rm bol} > 10^{46}$ erg s$^{-1}$", transform=ax3.transAxes)
 
 # 4. clustering
-ax = panel(grid[1, 0], "Quasar bias", "clustering")
-with h5py.File(f"{data}/clustering.hdf5", "r") as f:
-    g = f["bias"]
+ax = panel(grid[1, 0], "Quasar bias", "summary_statistics")
+if True:
+    g = stats["clustering/bias"]
     for i, color in enumerate(plt.cm.plasma(np.linspace(0, 0.8, 4))):
         ax.plot(g["redshift"][:], g["bias"][i], color=color,
                 label=rf"$10^{{{g['log_L_bol_min'][i]:g}}}$ to $10^{{{g['log_L_bol_max'][i]:g}}}$ erg s$^{{-1}}$")

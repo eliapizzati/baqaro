@@ -10,14 +10,15 @@ import matplotlib.pyplot as plt
 data = sys.argv[1] if len(sys.argv) > 1 else "."
 
 fig, axes = plt.subplots(1, 4, figsize=(17, 4))
-with h5py.File(f"{data}/clustering.hdf5", "r") as f:
+with h5py.File(f"{data}/summary_statistics.hdf5", "r") as stats:
+    f = stats["clustering"]
     for ax, name in zip(axes, ["z2.5", "z4.0", "z6.1"]):
         g = f[name]
         r = g["r_p"][:] if "r_p" in g else g["r"][:]     # comoving Mpc
         ax.plot(r, g["halo_model"][:], "k", label="from the host halo masses")
         ax.plot(r, g["direct"][:], "k--", label="measured in the simulation box")
         ylabel = r"$w_p(r_p)/r_p$" if "r_p" in g else "quasar-galaxy cross-correlation"
-        ax.set(xscale="log", yscale="log", xlabel="separation [comoving Mpc]", ylabel=ylabel,
+        ax.set(xscale="log", yscale="log", xlabel="projected separation [comoving Mpc]", ylabel=ylabel,
                title=f"z = {name[1:]}")
     axes[0].legend()
 

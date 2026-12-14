@@ -1,15 +1,18 @@
 #!/usr/bin/env python
-"""Posterior bands of the four emulated statistics, for the data release.
+"""Posterior percentiles of the four emulated statistics, for the data release.
 
-Draws parameter vectors from the fiducial chain (QLF + cERDF + clustering),
-evaluates the four portable emulators at each, and stores the 16th, 50th and
-84th percentiles together with the emulator prediction at the best fit. Reads
-only files of the release itself (numpy + h5py), so a reader can rerun it.
+Draws sets of parameters from the main chain of the fit (luminosity function +
+Eddington ratios + clustering), evaluates the four emulators at each of them,
+and stores the 16th, 50th and 84th percentiles together with the emulator
+prediction at the best fit. It reads only files of the release and needs only
+numpy and h5py, so you can rerun it, for example with another chain or with
+other percentiles.
 
-The result is on the EMULATOR grid (17 redshifts), not on the 41 redshifts of
-``summary_statistics.hdf5``, which holds the forward run at the best fit.
+The result is on the grid of the emulators (17 redshifts), not on the 41
+redshifts of ``summary_statistics.hdf5``, which holds the model run at the
+best fit.
 
-    python make_posterior_bands.py --release /path/to/release
+    python make_posterior_percentiles.py --release /path/to/the/downloaded/files
 """
 
 import argparse
@@ -23,10 +26,7 @@ import numpy as np
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)                       # the release root, when shipped
 sys.path[:0] = [_HERE, _ROOT]
-try:
-    from predict import load, predict                # inside the release
-except ImportError:
-    from predict import load, predict        # noqa: E402  in the code repository
+from predict import load, predict            # noqa: E402
 
 QUANTITIES = ("qlf", "bhmf", "cerdf", "qhmf")
 PERCENTILES = (16.0, 50.0, 84.0)
@@ -35,19 +35,17 @@ PERCENTILES = (16.0, 50.0, 84.0)
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--release", default=os.environ.get("BAQARO_RELEASE_DIR"))
+    ap.add_argument("--release", default=_ROOT, help="folder with the downloaded files")
     ap.add_argument("--n-draws", type=int, default=2000)
     ap.add_argument("--burn-in", type=int, default=20000)
     ap.add_argument("--seed", type=int, default=20261213)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
-    if not args.release and os.path.exists(os.path.join(_ROOT, "emulator_qlf.hdf5")):
-        args.release = _ROOT
-    if not args.release:
-        sys.exit("set BAQARO_RELEASE_DIR or pass --release")
     root = args.release
+    if not os.path.exists(os.path.join(root, "emulator_qlf.hdf5")):
+        sys.exit(f"the files of the release are not in {root}: pass --release")
     chain_rel = "chain_qlf_cerdf_corr.hdf5"
-    out = args.out or "posterior_bands_new.hdf5"
+    out = args.out or "posterior_percentiles_new.hdf5"
 
     with h5py.File(os.path.join(root, chain_rel), "r") as f:
         chain = f["mcmc/chain"][args.burn_in:]
@@ -63,8 +61,8 @@ def main():
     with h5py.File(out, "w") as g:
         g.attrs["description"] = (
             "16th/50th/84th percentiles of the four emulated statistics over "
-            f"{args.n_draws} draws of the fiducial posterior (QLF + cERDF + "
-            "clustering), and the emulator prediction at the best fit. All "
+            f"{args.n_draws} draws of the posterior of the main fit (luminosity function + "
+            "Eddington ratios + clustering), and the emulator prediction at the best fit. All "
             "values are log10 of the statistic in Mpc^-3 dex^-1, on the "
             "emulator grids (axes/). The bands carry the parameter uncertainty "
             "only, not the emulator error. Values below about -9.5 are empty "

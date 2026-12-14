@@ -36,36 +36,43 @@ the population grows far more steadily.
 </p>
 
 <p align="center">
-  <b>Start at the website:
-  <a href="https://eliapizzati.github.io/baqaro.html">eliapizzati.github.io/baqaro.html</a></b>
+  <b>Website:</b>
+  <a href="https://eliapizzati.github.io/baqaro.html">eliapizzati.github.io/baqaro.html</a>
+  (the model explained, with the six parameters on sliders)
   <br>
-  <sub>
-    A walkthrough of the model with the six parameters on sliders and the
-    emulator running live in the browser. Nothing to install, and the quickest
-    way to see what the model actually does. Data products:
-    see <a href="#links">Links</a>.
-  </sub>
-</p>
-
-<p align="center">
-  <b>Read the paper:
-  <a href="https://doi.org/10.1093/mnras/stag2348">MNRAS, doi:10.1093/mnras/stag2348</a></b>
+  <b>Paper:</b>
+  <a href="https://doi.org/10.1093/mnras/stag2348">MNRAS, doi:10.1093/mnras/stag2348</a>
   · <a href="https://arxiv.org/abs/2609.12061">arXiv:2609.12061</a>
   <br>
-  <b>Get the data:
-  <a href="https://doi.org/10.5281/zenodo.25164939">Zenodo, doi:10.5281/zenodo.25164939</a></b>
+  <b>Data:</b>
+  <a href="https://doi.org/10.5281/zenodo.25164939">Zenodo, doi:10.5281/zenodo.25164939</a>
+  · small files in <a href="#data-products-in-this-repository"><code>data_products/</code></a>
 </p>
 
-> [!IMPORTANT]
-> **The paper is accepted in MNRAS and the data products are public.** Summary
-> statistics, clustering predictions and the portable emulators live in this
-> repository's [`data_products/`](data_products/) folder; they, the MCMC chains,
-> a catalogue of quasars and massive black holes with positions, and individual
-> growth histories are archived on [Zenodo](https://doi.org/10.5281/zenodo.25164939). The full fiducial run
-> (782 GB) and the halo histories (3.5 TB) are too large for either; they are
-> available on request, and can be regenerated from the public FLAMINGO-10k
-> catalogues; see [Running from the FLAMINGO-10k merger trees](#running-from-the-flamingo-10k-merger-trees).
+## Data products in this repository
 
+The folder [`data_products/`](data_products/) holds the small files of the
+data release, ready to use after a clone (about 10 MB, read with `numpy` and
+`h5py`, nothing from the package needed):
+
+| In `data_products/` | What it is |
+|---|---|
+| `summary_statistics.hdf5`, `accretion_rate_distribution.hdf5` | The predictions of the best-fitting model: luminosity function, black hole mass function, Eddington ratio distribution, quasar host masses and clustering, from z = 8.7 to 0 |
+| `posterior_percentiles.hdf5` | The 1σ uncertainty of those predictions |
+| `emulator_*.hdf5`, `predict.py` | The emulators: the same predictions for any choice of the six parameters |
+| `observations.hdf5` | The measurements the paper compares the model with |
+| `paper_figures/` | Scripts that redraw the comparison figures of the paper from the files above |
+| `examples/` | Short plotting scripts, one figure each |
+
+```bash
+cd data_products
+python paper_figures/luminosity_function.py     # model against data, as in the paper
+```
+
+The large files (MCMC chains, the catalogue of quasars and massive black holes
+with positions, growth histories of individual black holes) are on
+[Zenodo](https://doi.org/10.5281/zenodo.25164939). Every file is described in
+[`data_products/DATA_RELEASE.md`](data_products/DATA_RELEASE.md).
 
 ## The model: emulators vs catalogue
 
@@ -76,13 +83,6 @@ parameters, over the full FLAMINGO-10k catalogue: all 2.25 billion resolved halo
 (of 3.24 billion tracks in the catalogue, a third of which never reach the
 40-particle resolution cut), as a 16-node job. Nothing is interpolated, so it *is* the model, and it resolves
 individual objects. It exists at one point in parameter space.
-One hygiene step is applied when its per-object products are read: a handful of
-HBT tracks (1,698 of 3.24 billion) have a recorded mass that jumps by more than a
-factor of ten between two consecutive snapshots — catalogue identity failures,
-not halo growth — and the model turns such a jump into a runaway black hole.
-`BAQARO_JUMP_CUT=10` makes the loader (`plotting_common/load_data_to_plot.py`)
-drop those black holes from the snapshot of the jump onward; the released
-catalogue and statistics already have it applied.
 
 **The emulators** are Gaussian-process surrogates for the four summary
 statistics (QLF, BHMF, cERDF, QHMF), good anywhere in the 6-D box in
@@ -103,14 +103,15 @@ histories) can only come from the fiducial run.
 
 ## What you can actually run
 
-Be aware of this before you clone. Five things you might want, and they are not
+Be aware of this before you clone. Six things you might want, and they are not
 equally ready:
 
 | You want to… | You need | Status |
 |---|---|---|
 | **Understand the model**, and see how it responds to each of its parameters | a browser | **Yes**, at the [website](https://eliapizzati.github.io/baqaro.html). |
-| **Predict the summary statistics** anywhere in the parameter box | a browser, or the emulator files | **Yes.** Interactively on the website, or offline from the portable emulators in [`data_products/`](data_products/) (also on [Zenodo](https://doi.org/10.5281/zenodo.25164939)). |
-| **Read the posteriors, or query individual objects**: chains, the catalogue of quasars and massive black holes, growth histories | `numpy`, `h5py`, and the data products | **Chains, catalogue and a set of individual growth histories: yes**, on [Zenodo](https://doi.org/10.5281/zenodo.25164939). The full run: on request (782 GB). |
+| **Predict the summary statistics** anywhere in the parameter box | a browser, or the emulator files | **Yes.** Interactively on the website, or offline from the portable emulators in [`data_products/`](data_products/). |
+| **Redraw the comparison figures of the paper**: luminosity function, Eddington ratios, clustering, bias, local mass function, model against data | `numpy`, `h5py`, `matplotlib` | **Yes**, with the scripts in [`data_products/paper_figures/`](data_products/paper_figures/). |
+| **Read the posteriors, or query individual objects**: chains, the catalogue of quasars and massive black holes, growth histories | `numpy`, `h5py`, and the data products | **Chains, catalogue and three sets of growth histories: yes**, on Zenodo. The full run (782 GB): on request. |
 | **Re-run the forward model**: evolve the population from the merger trees | the FLAMINGO-10k halo catalogues, which are **public**, one large lookup table that this repository builds, and a cluster for the full-catalogue version | **Yes.** See [below](#running-from-the-flamingo-10k-merger-trees). |
 | **Re-fit or re-emulate**: new likelihood, new priors, your own emulator | training data, which means running the row above once per parameter set | Yes, at that price. |
 
@@ -320,11 +321,13 @@ its whole body, and can block on a matplotlib window. Never name a file
   Black Hole Growth Histories and Quasar Lightcurves in a Cosmological
   Context*, Pizzati, Hennawi & Schaye, MNRAS (2026),
   [doi:10.1093/mnras/stag2348](https://doi.org/10.1093/mnras/stag2348).
-- **Data products**: <https://doi.org/10.5281/zenodo.25164939> (Zenodo). Summary statistics,
-  clustering predictions, portable emulators, MCMC chains, a catalogue with
-  positions at 21 redshifts (all quasars with L_bol > 10⁴⁴ erg/s and all black
-  holes above 10^7.5 M☉), and individual growth histories. The full fiducial run and halo histories are
-  available on request.
+- **Data products**: <https://doi.org/10.5281/zenodo.25164939> (Zenodo): everything
+  in `data_products/`, plus the MCMC chains, a catalogue with positions at 21
+  redshifts (all quasars with L_bol > 10⁴⁴ erg/s and all black holes above
+  10⁷ M☉), and three sets of individual growth histories. The full
+  fiducial run (782 GB) and the halo histories (3.5 TB) are too large to host:
+  they are available on request, and can be regenerated from the public
+  FLAMINGO-10k catalogues (see above).
   They include a 20-line `numpy` reader for the emulators, so using those needs
   nothing from this repository — and `main_mcmc` itself runs from the same
   portable files (`emulation/portable_emulator.py`): copy them to

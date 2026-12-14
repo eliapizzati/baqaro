@@ -16,7 +16,7 @@ with h5py.File(f"{data}/firstborn100_fine_history.hdf5", "r") as f:
     t = f["full_history/times_full_history"][:]          # cosmic time [Gyr]
     # read one black hole at a time (reading by time step is very slow)
     mass = [f["full_history/black_hole_masses_full_history"][:, j] for j in chosen]
-    lum = [f["full_history/Lbols_full_history"][:, j].astype(float) * 3.828e33 for j in chosen]
+    lum = [f["full_history/Lbols_full_history"][:, j].astype(float) * 3.826e33 for j in chosen]
 
 fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(9, 7))
 for m, color in zip(mass, plt.cm.viridis(np.linspace(0, 0.9, 5))):

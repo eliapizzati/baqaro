@@ -10,7 +10,7 @@ data = sys.argv[1] if len(sys.argv) > 1 else "."
 name = "z02.00"                               # part of the file name: redshift 2
 
 with h5py.File(f"{data}/catalogue_{name}.hdf5", "r") as f:
-    L = f["L_bol_Lsun"][:].astype(float) * 3.828e33                  # erg/s
+    L = f["L_bol_Lsun"][:].astype(float) * 3.826e33                  # erg/s
     x, y, z = f["x"][:], f["y"][:], f["z"][:]                        # comoving Mpc, 0 to 2800
 
 in_slice = z < 50                             # a slice 50 Mpc thick

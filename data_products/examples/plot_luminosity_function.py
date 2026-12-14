@@ -17,7 +17,7 @@ with h5py.File(f"{data}/summary_statistics.hdf5", "r") as f:
     qlf = f["log_qlfs"][:]                    # log10 Phi [Mpc^-3 dex^-1]
 
 # the uncertainty from the fit (17 redshifts)
-with h5py.File(f"{data}/posterior_bands.hdf5", "r") as f:
+with h5py.File(f"{data}/posterior_percentiles.hdf5", "r") as f:
     z_band = f["qlf/axes/redshift"][:]
     logL_band = f["qlf/axes/log_bins"][:]
     low, high = f["qlf/log_p16"][:], f["qlf/log_p84"][:]

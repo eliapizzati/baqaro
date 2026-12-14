@@ -17,8 +17,10 @@ with h5py.File(f"{data}/chain_qlf_cerdf_corr.hdf5", "r") as f:
 samples = chain.reshape(-1, 6)
 samples[:, names.index("logfseed")] += 10.5   # seed mass in a 10^10.5 Msun halo
 
+print("median and 16-84% range of each parameter (the seed mass as log10 M_seed):")
 for name, column in zip(names, samples.T):
     low, median, high = np.percentile(column, [16, 50, 84])
+    name = "log M_seed" if name == "logfseed" else name
     print(f"{name:18s} {median:7.3f}  +{high - median:.3f}  -{median - low:.3f}")
 
 fig, axes = plt.subplots(6, 6, figsize=(11, 11))

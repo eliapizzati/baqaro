@@ -30,7 +30,7 @@ ax1.set(xlabel=r"$\log_{10} \lambda_{\rm Edd}$", ylabel="probability density",
 ax1.legend()
 
 # right: median and 16-84% range versus redshift, for two populations
-with h5py.File(f"{data}/distribution_moments.hdf5", "r") as f:
+with h5py.File(f"{data}/accretion_rate_distribution.hdf5", "r") as f:
     z = f["redshift"][:]
     for group, label, color in [("accreting", "all accreting black holes", "C0"),
                                 ("bright_quasars", r"quasars above $10^{44}$ erg s$^{-1}$", "C1")]:

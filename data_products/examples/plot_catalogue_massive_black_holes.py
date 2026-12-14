@@ -13,19 +13,19 @@ name = "z02.00"                               # part of the file name: redshift 
 
 with h5py.File(f"{data}/catalogue_{name}.hdf5", "r") as f:
     M_bh = f["M_BH"][:]
-    massive = M_bh > 10 ** 7.5                # the catalogue is complete above this
+    massive = M_bh > 10 ** 7.0                # the catalogue is complete above this
     logM_bh = np.log10(M_bh[massive])
     logM_halo = np.log10(f["M_halo"][:][massive])
-    L = f["L_bol_Lsun"][:][massive].astype(float) * 3.828e33         # erg/s, 0 if not accreting
-print(massive.sum(), "massive black holes at z =", name[1:])
+    L = f["L_bol_Lsun"][:][massive].astype(float) * 3.826e33         # erg/s, 0 if not accreting
+print(massive.sum(), "massive black holes at z =", float(name[1:]))
 
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.5))
 
 ax1.hexbin(logM_halo, logM_bh, bins="log", gridsize=70, cmap="magma", mincnt=1)
 ax1.set(xlabel=r"$\log_{10} M_{\rm halo}$ [M$_\odot$]", ylabel=r"$\log_{10} M_{\rm BH}$ [M$_\odot$]",
-        title=r"all black holes above $10^{7.5}$ M$_\odot$")
+        title=r"all black holes above $10^{7}$ M$_\odot$")
 
-edges = np.arange(7.5, 10.6, 0.25)
+edges = np.arange(7.0, 10.6, 0.25)
 centres = 0.5 * (edges[1:] + edges[:-1])
 total, _ = np.histogram(logM_bh, bins=edges)
 for log_L_min, color in [(44, "C0"), (45, "C1"), (46, "C3")]:
