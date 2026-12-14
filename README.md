@@ -38,7 +38,6 @@ the population grows far more steadily.
 <p align="center">
   <b>Website:</b>
   <a href="https://eliapizzati.github.io/baqaro.html">eliapizzati.github.io/baqaro.html</a>
-  (the model explained, with the six parameters on sliders)
   <br>
   <b>Paper:</b>
   <a href="https://doi.org/10.1093/mnras/stag2348">MNRAS, doi:10.1093/mnras/stag2348</a>
@@ -76,7 +75,7 @@ with positions, growth histories of individual black holes) are on
 
 ## The model: emulators vs catalogue
 
-Two objects make "the model", and they answer different questions.
+Two objects make "the model": the fiducial, best-fit run and the emulators.
 
 **The fiducial run** is one forward evaluation at the adopted best-fit
 parameters, over the full FLAMINGO-10k catalogue: all 2.25 billion resolved halos
