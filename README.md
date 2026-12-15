@@ -4,6 +4,21 @@
   <sub><em>A</em> bacaro <em>is a traditional Venetian wine bar.</em></sub>
 </p>
 
+<p align="center">
+  <a href="https://eliapizzati.github.io/baqaro.html">
+    <img src="docs/assets/website_button.webp" alt="Project website" width="180">
+  </a>
+</p>
+
+<p align="center">
+  <b>Paper:</b>
+  <a href="https://doi.org/10.1093/mnras/stag2348">MNRAS</a>,
+  <a href="https://arxiv.org/abs/2609.12061">arXiv:2609.12061</a>
+  &nbsp;·&nbsp; <b>Data:</b>
+  <a href="https://doi.org/10.5281/zenodo.25164939">Zenodo</a>,
+  small files in <a href="#data-products-in-this-repository"><code>data_products/</code></a>
+</p>
+
 # BAQARO
 
 BAQARO (**Black hole Accretion and Quasar Activity in a Realistic Observational
@@ -33,19 +48,6 @@ the population grows far more steadily.
     luminosity function, quasar clustering and the conditional ERDF.
     <i>Bottom right:</i> what the fitted model then predicts.
   </sub>
-</p>
-
-<p align="center">
-  <b>Website:</b>
-  <a href="https://eliapizzati.github.io/baqaro.html">eliapizzati.github.io/baqaro.html</a>
-  <br>
-  <b>Paper:</b>
-  <a href="https://doi.org/10.1093/mnras/stag2348">MNRAS, doi:10.1093/mnras/stag2348</a>
-  · <a href="https://arxiv.org/abs/2609.12061">arXiv:2609.12061</a>
-  <br>
-  <b>Data:</b>
-  <a href="https://doi.org/10.5281/zenodo.25164939">Zenodo, doi:10.5281/zenodo.25164939</a>
-  · small files in <a href="#data-products-in-this-repository"><code>data_products/</code></a>
 </p>
 
 ## Data products in this repository
@@ -85,7 +87,8 @@ individual objects. It exists at one point in parameter space.
 
 **The emulators** are Gaussian-process surrogates for the four summary
 statistics (QLF, BHMF, cERDF, QHMF), good anywhere in the 6-D box in
-milliseconds, but blind to individual objects.
+milliseconds, but blind to individual objects. An interactive
+version is on the [project website](https://eliapizzati.github.io/baqaro.html#explorer).
 
 | | Fiducial run | Emulators |
 |---|---|---|
@@ -327,7 +330,6 @@ its whole body, and can block on a matplotlib window. Never name a file
   fiducial run (782 GB) and the halo histories (3.5 TB) are too large to host:
   they are available on request, and can in principle be regenerated from the public
   FLAMINGO-10k catalogues (see above).
-  
 
 ## Citation
 
