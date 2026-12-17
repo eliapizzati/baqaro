@@ -11,9 +11,10 @@
 </p>
 
 <p align="center">
-  <b>Paper:</b>
-  <a href="https://doi.org/10.1093/mnras/stag2348">MNRAS</a>,
-  <a href="https://arxiv.org/abs/2609.12061">arXiv:2609.12061</a>
+  <b>Papers:</b>
+  BAQARO I (<a href="https://doi.org/10.1093/mnras/stag2348">MNRAS</a>,
+  <a href="https://arxiv.org/abs/2609.12061">arXiv:2609.12061</a>),
+  BAQARO II (<a href="https://arxiv.org/abs/2612.25312">arXiv:2612.25312</a>)
   &nbsp;·&nbsp; <b>Data:</b>
   <a href="https://doi.org/10.5281/zenodo.25164939">Zenodo</a>,
   small files in <a href="#data-products-in-this-repository"><code>data_products/</code></a>
@@ -319,10 +320,14 @@ its whole body, and can block on a matplotlib window. Never name a file
 
 - **Website**: <https://eliapizzati.github.io/baqaro.html>, a walkthrough of the
   model with the emulator running live in the browser. Start here.
-- **Paper**: <https://arxiv.org/abs/2609.12061>, *BAQARO: Tracing Stochastic
+- **Model paper (BAQARO I)**: <https://arxiv.org/abs/2609.12061>, *BAQARO: Tracing Stochastic
   Black Hole Growth Histories and Quasar Lightcurves in a Cosmological
   Context*, Pizzati, Hennawi & Schaye, MNRAS (2026),
   [doi:10.1093/mnras/stag2348](https://doi.org/10.1093/mnras/stag2348).
+- **Quasar lightcurves paper (BAQARO II)**:
+  <https://arxiv.org/abs/2612.25312>, *BAQARO II: Reproducing Quasar Proximity
+  Zones at z ≈ 6 with Stochastic Lightcurves*, Pizzati et al., submitted to
+  MNRAS (2026).
 - **Data products**: <https://doi.org/10.5281/zenodo.25164939> (Zenodo): everything
   in `data_products/`, plus the MCMC chains, a catalogue with positions at 21
   redshifts (all quasars with L_bol > 10⁴⁴ erg/s and all black holes above
@@ -350,6 +355,36 @@ If you use BAQARO, please cite the model paper:
   year          = {2026},
   doi           = {10.1093/mnras/stag2348},
   eprint        = {2609.12061},
+  archivePrefix = {arXiv},
+  primaryClass  = {astro-ph.GA}
+}
+```
+
+If you use the quasar lightcurves, please also cite the second paper:
+
+> Pizzati, E., Hennawi, J. F., Schaye, J., et al. (2026),
+> *BAQARO II: Reproducing Quasar Proximity Zones at z ≈ 6 with Stochastic
+> Lightcurves*, submitted to MNRAS,
+> [arXiv:2612.25312](https://arxiv.org/abs/2612.25312).
+
+```bibtex
+@article{baqaro2_2026,
+  author        = {Pizzati, Elia and
+                   Hennawi, Joseph F. and
+                   Schaye, Joop and
+                   Kist, Timo and
+                   Eilers, Anna-Christina and
+                   Davies, Frederick B. and
+                   Bulichi, Teodora-Elena and
+                   Huang, Jiamu and
+                   Onorato, Silvia and
+                   Shen, Xuejian and
+                   Wang, Zihao},
+  title         = {{BAQARO II}: Reproducing Quasar Proximity Zones at
+                   $z\approx6$ with Stochastic Lightcurves},
+  journal       = {arXiv e-prints},
+  year          = {2026},
+  eprint        = {2612.25312},
   archivePrefix = {arXiv},
   primaryClass  = {astro-ph.GA}
 }
